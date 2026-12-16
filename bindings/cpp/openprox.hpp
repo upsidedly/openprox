@@ -55,6 +55,7 @@ public:
         }
         return *this;
     }
+    uint32_t native_handle() const noexcept { return handle_; }
     void close() const noexcept { opx_close(handle_); }
     ~Resource() { close(); }
 };
@@ -103,6 +104,10 @@ public:
     std::string discovery_hint() const { return call("hint").data; }
     using Resource::Resource;
     std::string invite() const { return call("invite").data; }
+    // Blocks for the life of the path or session. ICE URLs are separated by newlines.
+    void serve_webrtc(const Session& session, std::string_view ice_servers = {}) const {
+        call("webrtc", ice_servers, std::to_string(session.native_handle()));
+    }
     bool has_bluetooth() const { return call("bluetooth").data.at(0) == 1; }
     std::string address() const { return call("address").data; }
     Session accept() const { return Session(call("accept")); }
@@ -119,6 +124,10 @@ public:
     explicit Nearby(std::string_view directory) : Resource(detail::call(0, "open", directory)) {}
     NearbyLink open_nearby_link() const { return NearbyLink(call("link", "nearby")); }
     std::string discovery_hint(std::string_view input) const { return call("hint", input).data; }
+    // Blocks for the life of the path or session. ICE URLs are separated by newlines.
+    void hold_webrtc(const Session& session, std::string_view ice_servers = {}) const {
+        call("webrtc", ice_servers, std::to_string(session.native_handle()));
+    }
     std::string id() const { return call("id").data; }
     Service advertise(std::string_view name, const std::string& address = {}) const {
         return Service(call("advertise", name, address));

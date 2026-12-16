@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::BoxStream};
-use openprox::{DirectLink, Invitation, Nearby, Service, Session, Transport};
+use openprox::{DirectLink, Invitation, Nearby, PathOffer, Service, Session, Transport};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +24,7 @@ enum Object {
     Link(Box<DirectLink>),
     Listener(Box<Service>),
     Connection(Box<Session>),
+    Offer(Mutex<Option<PathOffer>>),
     Follow(AsyncMutex<Sessions>),
     Reader(AsyncMutex<quinn::RecvStream>),
     Writer(AsyncMutex<quinn::SendStream>),
@@ -78,23 +79,38 @@ pub fn close(handle: u32) {
     }
 }
 
+fn find(handle: u32) -> Result<Arc<Entry>> {
+    let objects = OBJECTS.lock().unwrap();
+    objects.get(&handle).cloned().context("closed handle")
+}
+
 pub async fn call(handle: u32, op: &str, data: &[u8], option: &str) -> Result<Reply> {
     if handle == 0 && op == "open" {
         ensure!(!data.is_empty(), "empty identity directory");
         return register(Object::Device(Nearby::open(from_utf8(data)?)?));
     }
     // Never hold the registry lock across I/O.
-    let entry = OBJECTS
-        .lock()
-        .unwrap()
-        .get(&handle)
-        .cloned()
-        .context("closed handle")?;
+    let entry = find(handle)?;
     tokio::select! {
         biased;
         _ = entry.stop.cancelled() => bail!("closed handle"),
         reply = dispatch(&entry.object, op, data, option) => reply,
     }
+}
+
+fn medium(name: &[u8]) -> Result<openprox::Path> {
+    use openprox::Path::*;
+    Ok(match name {
+        b"" | b"peer-wifi" => PeerWifi,
+        b"ble" => Bluetooth,
+        b"l2cap" => L2cap,
+        b"classic" => Classic,
+        b"wifi-direct" => WifiDirect,
+        b"hotspot" => Hotspot,
+        b"webrtc" => WebRtc,
+        b"nearby" => Nearby,
+        _ => bail!("unknown platform link"),
+    })
 }
 
 async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Result<Reply> {
@@ -119,12 +135,7 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
             } else {
                 d.clone()
             };
-            let link = match data {
-                b"ble" => device.open_bluetooth_link()?,
-                b"nearby" => device.open_nearby_link()?,
-                b"" => device.open_link()?,
-                _ => anyhow::bail!("unknown platform link"),
-            };
+            let link = device.open_path(medium(data)?)?;
             return register(Link(Box::new(link)));
         }
         (Device(d), "hint") => {
@@ -143,12 +154,7 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
         }
         (Listener(s), "hint") => return bytes(s.discovery_id()),
         (Listener(s), "link") => {
-            let link = match data {
-                b"ble" => s.open_bluetooth_link()?,
-                b"nearby" => s.open_nearby_link()?,
-                b"" => s.open_link()?,
-                _ => anyhow::bail!("unknown platform link"),
-            };
+            let link = s.open_path(medium(data)?)?;
             return register(Link(Box::new(link)));
         }
         (Listener(s), "bluetooth") => return bytes([s.has_bluetooth() as u8]),
@@ -214,16 +220,55 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
             let session = s.lock().await.next().await.context("follow ended")??;
             return register(Connection(Box::new(session)));
         }
+        // Path setup over a live session. The reply to "next_offer" names its medium.
+        (Connection(s), "request_path") => return bytes(s.request_path(option, data).await?),
+        (Connection(s), "next_offer") => {
+            let offer = s.next_offer().await?;
+            let kind = offer.kind().as_bytes().to_vec();
+            let mut reply = register(Offer(Mutex::new(Some(offer))))?;
+            reply.data = kind;
+            return Ok(reply);
+        }
+        (Offer(o), "body") => {
+            let offer = o.lock().unwrap();
+            return bytes(offer.as_ref().context("offer already answered")?.body());
+        }
+        (Offer(o), "answer") => {
+            let offer = o.lock().unwrap().take();
+            offer
+                .context("offer already answered")?
+                .answer(data)
+                .await?;
+        }
+        // These hold their path open until it ends or either handle is closed.
+        #[cfg(feature = "webrtc")]
+        (Device(_) | Listener(_), "webrtc") => {
+            let entry = find(option.parse()?)?;
+            let ice: Vec<String> = text()?.split_whitespace().map(str::to_owned).collect();
+            let work = async {
+                match (object, &entry.object) {
+                    (Device(d), Connection(s)) => d.hold_webrtc(s, &ice).await?,
+                    (Listener(l), Connection(s)) => l.serve_webrtc(s, &ice).await?,
+                    (Listener(l), Offer(o)) => {
+                        let offer = o.lock().unwrap().take();
+                        l.answer_webrtc(offer.context("offer already answered")?, &ice)
+                            .await?
+                    }
+                    _ => bail!("expected session"),
+                }
+                anyhow::Ok(())
+            };
+            tokio::select! {
+                _ = entry.stop.cancelled() => bail!("closed handle"),
+                result = work => result?,
+            }
+        }
+        #[cfg(not(feature = "webrtc"))]
+        (Device(_) | Listener(_), "webrtc") => bail!("built without the webrtc feature"),
         (Connection(s), "live") => return bytes([u8::from(!s.is_closed())]),
         (Connection(s), "path") => return bytes(s.path().as_str().as_bytes()),
         (Connection(s), "upgrade") => {
-            let id = option.parse::<u32>()?;
-            let candidate = OBJECTS
-                .lock()
-                .unwrap()
-                .get(&id)
-                .cloned()
-                .context("closed link")?;
+            let candidate = find(option.parse()?)?;
             let Link(link) = &candidate.object else {
                 bail!("expected link")
             };

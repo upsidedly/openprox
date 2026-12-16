@@ -13,6 +13,9 @@ class Resource {
   readonly #id: number;
 
   /** @internal */
+  get handle(): number { return this.#id; }
+
+  /** @internal */
   constructor(reply: Reply) {
     this.#id = reply.handle;
     cleanup.register(this, this.#id, this);
@@ -39,9 +42,11 @@ export class NearbyLink extends Resource {
   async connect(name: string): Promise<Session> { return new Session(await this.call("connect", name)); }
 }
 
+export type PacketMedium = "nearby" | "ble" | "classic" | "l2cap" | "peer-wifi" | "wifi-direct" | "hotspot" | "webrtc";
+
 class Endpoint extends Resource {
-  async openNearbyLink(): Promise<NearbyLink> {
-    return new NearbyLink(await this.call("link", "nearby"));
+  async openNearbyLink(medium: PacketMedium = "nearby"): Promise<NearbyLink> {
+    return new NearbyLink(await this.call("link", medium));
   }
 }
 
@@ -51,6 +56,10 @@ export class Nearby extends Endpoint {
   }
   static async open(directory: string): Promise<Nearby> {
     return new Nearby(await native.call(0, "open", Buffer.from(directory), ""));
+  }
+  /** Offer a WebRTC path to a host running serveWebRTC. Resolves when the path ends. */
+  async holdWebRTC(session: Session, iceServers: string[] = []): Promise<void> {
+    await this.call("webrtc", iceServers.join("\n"), String(session.handle));
   }
   async id(): Promise<Buffer> { return (await this.call("id")).data; }
   async advertise(name: string, address = ""): Promise<Service> {
@@ -71,6 +80,10 @@ export class Nearby extends Endpoint {
 
 export class Service extends Endpoint {
   async discoveryHint(): Promise<Buffer> { return (await this.call("hint")).data; }
+  /** Answer a session's WebRTC offers. Runs until the session or service closes, then rejects. */
+  async serveWebRTC(session: Session, iceServers: string[] = []): Promise<void> {
+    await this.call("webrtc", iceServers.join("\n"), String(session.handle));
+  }
   async invite(): Promise<string> { return (await this.call("invite")).data.toString(); }
   async hasBluetooth(): Promise<boolean> { return (await this.call("bluetooth")).data[0] === 1; }
   async address(): Promise<string> { return (await this.call("address")).data.toString(); }

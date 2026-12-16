@@ -12,6 +12,18 @@ public enum Transport: String, Sendable {
     case bluetooth = "ble"
     case automatic = "auto"
     case peerToPeer = "direct"
+    case l2cap = "l2cap"
+}
+
+/// Paths that `.automatic` may add to a live session. Use the same set on both devices.
+public struct Upgrades: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let peerWiFi = Upgrades(rawValue: 1)
+    public static let l2cap = Upgrades(rawValue: 2)
+    /// An iOS client joining an Android host. The user approves each network.
+    public static let hotspot = Upgrades(rawValue: 4)
+    public static let webRTC = Upgrades(rawValue: 8)
 }
 
 // Rust handles are immutable, process-local IDs. Closing wakes outstanding calls.
@@ -51,7 +63,13 @@ func background<T>(_ operation: @escaping @Sendable () throws -> T) async throws
 
 public final class Nearby: Sendable {
     let device: Handle
-    public init(directory: URL) throws {
+    private let upgrades: Upgrades
+    private let ice: String
+    /// `iceServers` lists STUN URLs for WebRTC. Without any, only directly
+    /// reachable addresses are offered.
+    public init(directory: URL, upgrades: Upgrades = [.peerWiFi, .l2cap], iceServers: [String] = []) throws {
+        self.upgrades = upgrades
+        ice = iceServers.joined(separator: "\n")
         device = try Handle(0).create("open", directory.path)
     }
     public func close() { device.close() }
@@ -60,14 +78,19 @@ public final class Nearby: Sendable {
     public func revoke(_ peer: Data, for name: String) throws { _ = try device.call("revoke", peer, name) }
 
     public func advertise(_ name: String, via mode: Transport = .lan) async throws -> Service {
-        let host = try await background { [device] in try device.create("advertise", name, mode.rawValue) }
+        let host = try await background { [device] in try device.create("advertise", name, mode == .l2cap ? "direct" : mode.rawValue) }
         switch mode {
-        case .peerToPeer: return try await Service(host, WiFiHost.start(host))
+        case .peerToPeer: return try await Service(host, [WiFiHost.start(host)])
+        case .l2cap: return try await Service(host, [L2CAPHost.start(host)])
         case .automatic:
-            let listener = try? await WiFiHost.start(host, optional: true)
-            if Task.isCancelled { listener?.close(); host.close(); throw CancellationError() }
-            return Service(host, listener)
-        default: return Service(host, nil)
+            var listeners = [any LinkLifetime]()
+            if let wifi = try? await WiFiHost.start(host, optional: true) { listeners.append(wifi) }
+            if upgrades.contains(.l2cap), let l2cap = try? await L2CAPHost.start(host, optional: true) {
+                listeners.append(l2cap)
+            }
+            if Task.isCancelled { listeners.forEach { $0.close() }; host.close(); throw CancellationError() }
+            return Service(host, listeners, ice: upgrades.contains(.webRTC) ? ice : nil)
+        default: return Service(host, [])
         }
     }
 
@@ -80,6 +103,12 @@ public final class Nearby: Sendable {
     }
 
     private func dial(_ op: String, _ input: String, _ mode: Transport) async throws -> Session {
+        if mode == .l2cap {
+            let link = try device.create("link", "l2cap")
+            let path = try await L2CAPClient.find(device.bytes("hint", Data(input.utf8)), link: link, timeout: 20)
+            do { return try await Session(background { try link.create(op, input) }, path) }
+            catch { path.close(); throw error }
+        }
         var selected: WiFiPath?
         if mode == .peerToPeer || mode == .automatic {
             let hint = try device.bytes("hint", Data(input.utf8))
@@ -102,24 +131,59 @@ public final class Nearby: Sendable {
         }
         let connection = try await background { [device] in try device.create(op, input, mode.rawValue) }
         guard mode == .automatic else { return Session(connection) }
-        let hint = try device.bytes("hint", Data(input.utf8))
-        return Session(connection, upgrades: Task { [device] in
-            while !Task.isCancelled {
-                do {
-                    guard try connection.bytes("live").first == 1 else { break }
-                    let candidate = try await WiFiPath.find(hint, link: device.create("link"), timeout: 5)
-                    defer { candidate.close() }
-                    try Task.checkCancellation()
-                    // The bridge holds a winning link until loss or replacement.
-                    _ = try await background {
-                        try connection.call("upgrade", Data(), String(candidate.link.id)).1
+        return try Session(connection, upgrades: upgrade(connection, device.bytes("hint", Data(input.utf8))))
+    }
+
+    // A selected path occupies its task. Two tasks let a session on L2CAP keep
+    // looking for Wi-Fi. A faster selection ends the slower one.
+    private func upgrade(_ session: Handle, _ hint: Data) throws -> [Task<Void, Never>] {
+        let bluetooth = try session.bytes("path") == Data("ble".utf8)
+        let groups: [[Upgrades]] = [[.peerWiFi, .hotspot, .webRTC], bluetooth ? [.l2cap] : []]
+        return groups.map { $0.filter(upgrades.contains) }.filter { !$0.isEmpty }.map { methods in
+            Task { [self] in
+                while !Task.isCancelled {
+                    for method in methods {
+                        guard (try? session.bytes("live").first) == 1 else { return }
+                        // An unsuccessful attempt leaves the active path intact.
+                        try? await attempt(method, session, hint)
+                        if Task.isCancelled { return }
                     }
-                } catch {
-                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .seconds(15))
                 }
-                try? await Task.sleep(for: .seconds(15))
             }
-        })
+        }
+    }
+
+    /// Returns when a candidate is rejected, lost or replaced.
+    private func attempt(_ method: Upgrades, _ session: Handle, _ hint: Data) async throws {
+        if method == .webRTC {
+            return try await background { [device, ice] in
+                _ = try device.call("webrtc", Data(ice.utf8), String(session.id))
+            }
+        }
+        func hold(_ path: any LinkLifetime, _ link: Handle) async throws {
+            defer { path.close() }
+            try Task.checkCancellation()
+            _ = try await background { try session.call("upgrade", Data(), String(link.id)).1 }
+        }
+        switch method {
+        case .l2cap:
+            let link = try device.create("link", "l2cap")
+            try await hold(L2CAPClient.find(hint, link: link, timeout: 12), link)
+        case .hotspot:
+            #if os(iOS)
+            let link = try device.create("link", "hotspot")
+            defer { link.close() }
+            let (path, ssid) = try await Hotspot.join(session, link: link)
+            defer { Hotspot.leave(ssid) }
+            try await hold(path, link)
+            #else
+            throw OpenProxError("Hotspot upgrades require iOS")
+            #endif
+        default:
+            let link = try device.create("link")
+            try await hold(WiFiPath.find(hint, link: link, timeout: 5), link)
+        }
     }
 }
 
@@ -129,28 +193,36 @@ extension WiFiPath: LinkLifetime {}
 
 public final class Service: Sendable {
     private let host: Handle
-    private let listener: (any LinkLifetime)?
-    init(_ host: Handle, _ listener: (any LinkLifetime)?) { self.host = host; self.listener = listener }
-    public func close() { listener?.close(); host.close() }
+    private let listeners: [any LinkLifetime]
+    private let ice: String?
+    init(_ host: Handle, _ listeners: [any LinkLifetime], ice: String? = nil) {
+        self.host = host; self.listeners = listeners; self.ice = ice
+    }
+    public func close() { listeners.forEach { $0.close() }; host.close() }
     deinit { close() }
     public func invite() throws -> String { try String(decoding: host.bytes("invite"), as: UTF8.self) }
     public func hasBluetooth() throws -> Bool { try host.bytes("bluetooth").first == 1 }
     public func accept() async throws -> Session {
-        try await background { [host] in try Session(host.create("accept")) }
+        let session = try await background { [host] in try host.create("accept") }
+        if let ice {
+            // Answers WebRTC offers until the session or service closes.
+            Thread { [host] in _ = try? host.call("webrtc", Data(ice.utf8), String(session.id)) }.start()
+        }
+        return Session(session)
     }
 }
 
 public final class Session: Sendable {
     private let session: Handle
     private let path: (any LinkLifetime)?
-    private let upgrades: Task<Void, Never>?
-    init(_ session: Handle, _ path: (any LinkLifetime)? = nil, upgrades: Task<Void, Never>? = nil) {
+    private let upgrades: [Task<Void, Never>]
+    init(_ session: Handle, _ path: (any LinkLifetime)? = nil, upgrades: [Task<Void, Never>] = []) {
         self.session = session
         self.path = path
         self.upgrades = upgrades
     }
     public func activePath() throws -> String { try String(decoding: session.bytes("path"), as: UTF8.self) }
-    public func close() { upgrades?.cancel(); session.close(); path?.close() }
+    public func close() { upgrades.forEach { $0.cancel() }; session.close(); path?.close() }
     deinit { close() }
     public func peer() throws -> Data { try session.bytes("peer") }
     public func send(_ data: Data) async throws {

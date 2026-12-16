@@ -30,7 +30,7 @@ def test_nearby():
         except OpenProxError:
             return
 
-    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(2) as pool, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool, ExitStack() as stack:
         device = stack.enter_context(Nearby.open(Path(directory) / "client"))
         host = stack.enter_context(Nearby.open(Path(directory) / "host"))
         service = stack.enter_context(host.advertise("mobile", Transport.DIRECT))
@@ -48,8 +48,8 @@ def test_nearby():
         print("Nearby pairing, hints and reconnect passed")
 
 
-def test_switch(candidate, expected):
-    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(5) as pool, ExitStack() as stack:
+def test_switch(candidate, expected, webrtc=False):
+    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(8) as pool, ExitStack() as stack:
         device = stack.enter_context(Nearby.open(Path(directory) / "client"))
         host = stack.enter_context(Nearby.open(Path(directory) / "host"))
         service = stack.enter_context(host.advertise("mobile", "direct"))
@@ -69,9 +69,13 @@ def test_switch(candidate, expected):
         stack.enter_context(session)
         peer = stack.enter_context(service.accept())
         assert session.path() == peer.path() == "ble"
-        link = wire(candidate, 0)
-        pending = pool.submit(_call, session._handle, "upgrade", b"", str(link))
-        deadline = time.monotonic() + 5
+        if webrtc:
+            pool.submit(service.serve_webrtc, peer)
+            pending = pool.submit(device.hold_webrtc, session)
+        else:
+            link = wire(candidate, 0)
+            pending = pool.submit(_call, session._handle, "upgrade", b"", str(link))
+        deadline = time.monotonic() + 15
         while session.path() != expected:
             if pending.done():
                 pending.result()
@@ -93,6 +97,13 @@ if __name__ == "__main__":
     if "--worker" in sys.argv:
         test_nearby()
         test_switch("", "peer-wifi")
-        test_switch("nearby", "nearby")
+        for medium in ("nearby", "l2cap", "classic", "wifi-direct", "hotspot"):
+            test_switch(medium, medium)
+        try:
+            test_switch("", "webrtc", webrtc=True)
+        except OpenProxError as error:
+            if "without the webrtc feature" not in str(error):
+                raise
+            print("WebRTC skipped: not in this build")
     else:
-        subprocess.run([sys.executable, __file__, "--worker"], timeout=20, check=True)
+        subprocess.run([sys.executable, __file__, "--worker"], timeout=60, check=True)

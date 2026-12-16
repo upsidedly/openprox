@@ -2,7 +2,19 @@ import Foundation
 
 @main struct MobileHost {
     static func main() async throws {
-        for path in ["ble", "nearby"] { try await run(path) }
+        try parse()
+        for path in ["ble", "l2cap"] { try await run(path) }
+    }
+
+    static func parse() throws {
+        // The same bytes are produced by the Java encoder in MobileGuest.
+        let bytes = Data([4]) + Data("room".utf8) + Data([8]) + Data("password".utf8) + Data([192, 168, 49, 1, 1, 2])
+        let details = try HotspotDetails(bytes)
+        guard details.ssid == "room", details.passphrase == "password", details.address == "192.168.49.1",
+              details.port == 258 else { throw OpenProxError("Network details mismatch") }
+        for bad in [bytes.dropLast(), bytes + Data([0]), Data([0])] where (try? HotspotDetails(Data(bad))) != nil {
+            throw OpenProxError("Malformed network details accepted")
+        }
     }
 
     static func run(_ path: String) async throws {
@@ -11,7 +23,7 @@ import Foundation
         let device = try Handle(0).create("open", dir.appendingPathComponent("host").path)
         let host = try device.create("advertise", "mobile", "direct")
         let link = try host.create("link", path, "")
-        let service = Service(host, nil)
+        let service = Service(host, [])
         let invitation = try Data(service.invite().utf8)
         let input = Pipe(), output = Pipe()
         let child = Process()
@@ -26,25 +38,24 @@ import Foundation
         try tx.write(contentsOf: Data([0, UInt8(invitation.count)]) + invitation)
         let expected = try host.bytes("hint")
         guard rx.readData(ofLength: 16) == expected else { throw OpenProxError("Discovery hint mismatch") }
-        DispatchQueue.global().async {
+        if path == "l2cap" {
+            // A loopback TCP stream stands in for the radio channel beneath the real framing.
+            let port = [UInt8](rx.readData(ofLength: 2))
+            var input: InputStream?, output: OutputStream?
+            Stream.getStreamsToHost(withName: "127.0.0.1", port: Int(port[0]) << 8 | Int(port[1]),
+                                    inputStream: &input, outputStream: &output)
+            StreamPath(input!, output!, link).start()
+        } else { DispatchQueue.global().async {
             defer { link.close() }
             do {
                 while let prefix = rx.readData(ofLength: 1).first {
-                    if path == "nearby" {
-                        guard let low = rx.readData(ofLength: 1).first else { break }
-                        let count = Int(prefix) * 256 + Int(low)
-                        if count > 0 { _ = try link.bytes("push", rx.readData(ofLength: count)) }
-                        let packet = try link.bytes("poll")
-                        try tx.write(contentsOf: Data([UInt8(packet.count >> 8), UInt8(packet.count & 255)]) + packet)
-                        continue
-                    }
                     let size = prefix
                     _ = try link.bytes("ingest", rx.readData(ofLength: Int(size)))
                     let part = try link.bytes("fragment", Data([20]))
                     try tx.write(contentsOf: Data([UInt8(part.count)]) + part)
                 }
             } catch { service.close() }
-        }
+        } }
         let peer = try await service.accept()
         guard try peer.activePath() == path else { throw OpenProxError("Wrong path") }
         let id = try await peer.recv()

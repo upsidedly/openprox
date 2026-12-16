@@ -33,7 +33,12 @@ pub enum Path {
     Lan,
     Bluetooth,
     PeerWifi,
-    /// Google Nearby Connections selects and may change the underlying medium.
+    Classic,
+    L2cap,
+    WifiDirect,
+    Hotspot,
+    WebRtc,
+    /// Application-supplied packet link with an unspecified medium.
     Nearby,
 }
 impl Path {
@@ -42,6 +47,11 @@ impl Path {
             Self::Lan => "lan",
             Self::Bluetooth => "ble",
             Self::PeerWifi => "peer-wifi",
+            Self::Classic => "classic",
+            Self::L2cap => "l2cap",
+            Self::WifiDirect => "wifi-direct",
+            Self::Hotspot => "hotspot",
+            Self::WebRtc => "webrtc",
             Self::Nearby => "nearby",
         }
     }
@@ -339,7 +349,12 @@ fn better(current: Path, rtt: Duration, next: Path, sample: Duration) -> bool {
     if current == next || next == Path::Bluetooth {
         return false;
     }
-    if current == Path::Lan && next == Path::PeerWifi {
+    let bluetooth = |p| matches!(p, Path::Bluetooth | Path::Classic | Path::L2cap);
+    // A short Bluetooth round trip says nothing about its much lower capacity.
+    if bluetooth(next) && !bluetooth(current) {
+        return false;
+    }
+    if current == Path::Lan && matches!(next, Path::PeerWifi | Path::WifiDirect | Path::Hotspot) {
         return sample <= rtt + rtt / 10 + Duration::from_millis(1);
     }
     sample < rtt - rtt / 5
@@ -489,13 +504,13 @@ impl Session {
         self.route.as_ref().map(|r| r.kind()).unwrap_or(Path::Lan)
     }
 
-    /// Probe an additional platform Wi-Fi or Nearby Connections link. A successful switch preserves this
+    /// Probe an additional native packet link. A successful switch preserves this
     /// session, including streams already open in both directions.
     pub async fn try_upgrade(&self, link: &crate::DirectLink) -> Result<bool> {
         let route = self.route.as_ref().ok_or(Error::WrongRole)?;
         if !route.client
             || link.host
-            || !matches!(link.kind(), Path::PeerWifi | Path::Nearby)
+            || matches!(link.kind(), Path::Lan | Path::Bluetooth)
             || self.path() == link.kind()
         {
             return Ok(false);
@@ -568,5 +583,7 @@ mod tests {
         assert!(!better(Path::PeerWifi, ms(20), Path::Lan, ms(18)));
         assert!(better(Path::Lan, ms(10), Path::PeerWifi, ms(10)));
         assert!(!better(Path::Lan, ms(5), Path::PeerWifi, ms(25)));
+        assert!(better(Path::Bluetooth, ms(55), Path::L2cap, ms(20)));
+        assert!(!better(Path::WifiDirect, ms(55), Path::L2cap, ms(5)));
     }
 }

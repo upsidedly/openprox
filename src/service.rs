@@ -141,12 +141,20 @@ impl Service {
         )
     }
 
-    /// Attach one verified Google Nearby Connections endpoint.
+    /// Attach an application-provided packet link.
     pub fn open_nearby_link(&self) -> Result<crate::DirectLink> {
+        self.open_path(crate::Path::Nearby)
+    }
+
+    /// Attach a platform path. LAN uses a separate UDP socket.
+    pub fn open_path(&self, kind: crate::Path) -> Result<crate::DirectLink> {
+        if kind == crate::Path::Lan {
+            return Err(crate::Error::InvalidAddress);
+        }
         crate::DirectLink::with_kind(
             self.acceptor.device.clone(),
             Some(self.acceptor.clone()),
-            crate::Path::Nearby,
+            kind,
         )
     }
 

@@ -57,6 +57,8 @@ mod service;
 mod session;
 mod tls;
 mod upgrade;
+#[cfg(feature = "webrtc")]
+mod webrtc;
 use std::sync::Arc;
 pub use upgrade::Path;
 use upgrade::{Route, Switch};
@@ -72,7 +74,7 @@ use tokio::{
 pub use bytes::Bytes;
 pub use identity::{Invitation, Nearby, PeerId};
 pub use service::Service;
-pub use session::{MAX_DATAGRAM, MAX_MESSAGE, Session};
+pub use session::{MAX_DATAGRAM, MAX_MESSAGE, PathOffer, Session};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -83,6 +85,8 @@ pub enum Error {
     InvalidPacket,
     #[error("invalid or out-of-order Bluetooth fragment")]
     InvalidFragment,
+    #[error("malformed or oversized path offer")]
+    InvalidOffer,
     #[error("this operation requires a client link")]
     WrongRole,
     #[error("this service has no LAN socket")]

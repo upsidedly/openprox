@@ -1,8 +1,8 @@
 # Language bindings
 
-The bindings use the [Rust implementation](../src/lib.rs) in the application process. TypeScript uses a Node-API addon. Python, Go, C++, Swift and Java use a common C interface. Swift adds an Apple peer-to-peer Wi-Fi adapter. Java adds Android Wi-Fi Aware and Bluetooth adapters. See the [mobile setup guide](../docs/routerless.md#mobile-applications) for build and permission requirements.
+The bindings use the [Rust implementation](../src/lib.rs) in the application process. TypeScript uses a Node-API addon. Python, Go, C++, Swift and Java use a common C interface. Swift adds peer-to-peer Wi-Fi, L2CAP and hotspot adapters. Java adds Android Bluetooth and Wi-Fi adapters. See the [mobile setup guide](../docs/routerless.md#mobile-applications) for build and permission requirements.
 
-The optional [Google Nearby Connections integration](../docs/google-nearby.md) adds SDK adapters for Java, Swift and C++. Rust, Python, Go, C++ and TypeScript also expose the packet interface for applications that already manage their own Nearby endpoint.
+TypeScript, Python, Go and C++ also expose a packet interface. An application that manages its own radio can attach it with `openNearbyLink` (`open_nearby_link` in Python and C++) and forward whole packets.
 
 ## Build from source
 
@@ -33,7 +33,20 @@ The default is LAN discovery. To include Bluetooth, add `--features bluetooth` t
 
 Import `Transport` alongside `Nearby` in Python and TypeScript. The same second argument applies to `pair` and `follow` (Go uses `PairAt` and `FollowAt`). A Bluetooth-only service has no IPv4 address. Querying its address returns an error.
 
-Automatic sessions can switch paths without returning a new session object. Inspect the active path using `session.path()` in Rust, Python and C++, `await session.path()` in TypeScript, `session.Path()` in Go, or `session.activePath()` in Swift and Java. These calls return `ble`, `lan`, `peer-wifi` or `nearby`. A Nearby connection can change its underlying radio without changing this value. See [automatic selection](../docs/routerless.md#automatic-selection) for the comparison policy and fallback behavior.
+Automatic sessions can switch paths without returning a new session object. Inspect the active path using `session.path()` in Rust, Python and C++, `await session.path()` in TypeScript, `session.Path()` in Go, or `session.activePath()` in Swift and Java. These calls return `lan`, `ble`, `l2cap`, `classic`, `peer-wifi`, `wifi-direct`, `hotspot` or `webrtc`. An application-supplied link with no declared medium returns `nearby`. See [automatic selection](../docs/routerless.md#automatic-selection) for the comparison policy and fallback behavior.
+
+### WebRTC
+
+Add `--features webrtc` to the Cargo build commands to include WebRTC data channels. The host answers offers for a session and the client holds the path open. Both calls block, so run each on its own thread or task. Setup messages travel over the existing session. The following Python calls have equivalents in TypeScript (`serveWebRTC`, `holdWebRTC`), Go (`ServeWebRTC`, `HoldWebRTC`) and C++ (`serve_webrtc`, `hold_webrtc`).
+
+```python
+# Host, after service.accept()
+Thread(target=service.serve_webrtc, args=(session,), daemon=True).start()
+# Client, after device.connect(...)
+Thread(target=device.hold_webrtc, args=(session,), daemon=True).start()
+```
+
+The primary session must use Bluetooth, a direct link or automatic mode. A plain LAN session cannot change paths. Pass STUN URLs as the second argument if the peers need to reach one another across separate networks.
 
 ## Python
 

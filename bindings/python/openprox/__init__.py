@@ -70,7 +70,7 @@ class _Resource:
 
 
 class NearbyLink(_Resource):
-    """One verified Nearby Connections endpoint. Forward whole byte payloads."""
+    """One application-supplied packet path to a single peer. Forward whole packets."""
 
     def pull(self) -> bytes:
         return _call(self._handle, "pull")[1]
@@ -86,8 +86,8 @@ class NearbyLink(_Resource):
 
 
 class _Endpoint(_Resource):
-    def open_nearby_link(self) -> NearbyLink:
-        return NearbyLink(_call(self._handle, "link", "nearby")[0])
+    def open_nearby_link(self, medium: str = "nearby") -> NearbyLink:
+        return NearbyLink(_call(self._handle, "link", medium)[0])
 
 
 class Nearby(_Endpoint):
@@ -97,6 +97,10 @@ class Nearby(_Endpoint):
     @classmethod
     def open(cls, directory: str | Path) -> Nearby:
         return cls(_call(0, "open", str(directory))[0])
+
+    def hold_webrtc(self, session: Session, ice_servers: tuple[str, ...] = ()) -> None:
+        """Offer a WebRTC path to a host running serve_webrtc. Blocks until the path ends."""
+        _call(self._handle, "webrtc", "\n".join(ice_servers), str(session._handle))
 
     def id(self) -> bytes:
         return _call(self._handle, "id")[1]
@@ -123,6 +127,10 @@ class Nearby(_Endpoint):
 class Service(_Endpoint):
     def discovery_hint(self) -> bytes:
         return _call(self._handle, "hint")[1]
+
+    def serve_webrtc(self, session: Session, ice_servers: tuple[str, ...] = ()) -> None:
+        """Answer a session's WebRTC offers. Blocks, then raises when the session closes."""
+        _call(self._handle, "webrtc", "\n".join(ice_servers), str(session._handle))
 
     def has_bluetooth(self) -> bool:
         return _call(self._handle, "bluetooth")[1] == bytes([1])

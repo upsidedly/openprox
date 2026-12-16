@@ -4,19 +4,27 @@ Two devices can establish an OpenProx session without joining the same Wi-Fi net
 
 ## Choosing a connection method
 
-| Devices | Direct path | Application interface |
-| --- | --- | --- |
-| iPhone, iPad or Mac with another Apple device | Peer-to-peer Wi-Fi through Network.framework | Swift `.peerToPeer` |
-| Two Android devices with Wi-Fi Aware available | Wi-Fi Aware data path | Java or Kotlin `Nearby.Transport.WIFI_AWARE` |
-| Android, iOS, macOS, Windows or Linux with compatible Bluetooth hardware | Bluetooth Low Energy (BLE) | Bluetooth mode in both applications |
-| Devices with compatible Google Nearby Connections implementations | The SDK selects a shared method and can upgrade it during use | [GoogleNearby in Java, Swift or C++](google-nearby.md) |
-| Devices already on a reachable IPv4 network | UDP over the LAN | Default Rust and desktop APIs, Swift `.lan`, Android `LAN` |
+OpenProx implements these methods itself. None of them uses Google Play services or another proximity SDK.
 
-For example, an Android phone can use Bluetooth to control a Mac. An iPhone and a Mac can use Apple peer-to-peer Wi-Fi for a higher-bandwidth connection. Apple peer-to-peer Wi-Fi and Android Wi-Fi Aware use different discovery procedures here. The built-in Bluetooth adapters share a wire format across platforms. If both applications use the Google adapter, the SDK also negotiates other methods that the devices have in common.
+| Method | Available on | Can start a session | Selected with |
+| --- | --- | --- | --- |
+| Bluetooth Low Energy (GATT) | Android, iOS, macOS, Windows, Linux | Yes | Bluetooth mode |
+| L2CAP channel over Bluetooth Low Energy | Android, iOS, macOS | Yes | `L2CAP` or `.l2cap` |
+| Bluetooth Classic (RFCOMM) | Android | Yes | `CLASSIC` |
+| Wi-Fi Aware | Android | Yes | `WIFI_AWARE` |
+| Apple peer-to-peer Wi-Fi | iOS, macOS | Yes | `.peerToPeer` |
+| UDP on an existing LAN | All | Yes | Default |
+| Wi-Fi Direct | Android | Upgrade only | `WIFI_DIRECT` |
+| Local-only hotspot | Android host with an Android or iOS client | Upgrade only | `HOTSPOT` or `.hotspot` |
+| WebRTC data channel | All, with the `webrtc` build feature | Upgrade only | `WEBRTC`, `.webRTC` or the binding calls |
 
-Start with Wi-Fi for files or live audio. The BLE adapter serializes reads and writes, so a large packet can require dozens of radio transactions. It is intended for small messages. Throughput, energy use and latency on physical devices have yet to be measured.
+An upgrade-only method needs setup details, such as a network password. The peers exchange them over a session that is already encrypted and authorized.
 
-**Implementation status.** The radio adapters are experimental. The Rust and Swift code has been built for macOS and arm64 iOS. The Java adapters have been compiled against Android API 36. The JNI bridge has run on a desktop JVM. Android NDK packaging, Windows and Linux builds, and over-the-air operation on each platform remain unverified. OpenProx defines its own wire format. A peer running Google Nearby Connections alone cannot join an OpenProx session.
+Start with Wi-Fi for files or live audio. The GATT adapter serializes reads and writes, so a large packet can require dozens of radio transactions. An L2CAP channel avoids that exchange. Throughput, energy use and latency on physical devices have yet to be measured.
+
+**Implementation status.** The radio adapters are experimental, and **none has been tested between two physical devices**. The Rust library has been built for macOS and arm64 iOS. The Swift sources type-check for iOS. The Java sources compile against Android API 36. WebRTC has been tested between two peers on one computer. The packet framing for L2CAP and Classic, and the UDP loop for Wi-Fi Direct and hotspots, have been tested over loopback sockets. Android NDK packaging and Windows and Linux builds remain unverified.
+
+**Platform limits.** Apple provides no public Wi-Fi Direct API, and iOS gives applications no RFCOMM access. OpenProx has no Classic, Wi-Fi Direct or hotspot adapter for Windows, Linux or macOS. OpenProx defines its own wire format, so a peer running only Google Nearby Connections cannot join a session.
 
 ## Bluetooth demonstration
 
@@ -67,8 +75,8 @@ Enable automatic mode on both devices. The host advertises on the available inte
 | Client | Initial selection | During a session |
 | --- | --- | --- |
 | Rust `Transport::Auto` and desktop bindings | Start BLE discovery, then start LAN discovery after 150 ms. The first authenticated handshake wins. | Probe the LAN from a BLE session. Platform adapters can also offer a direct Wi-Fi link through `Session::try_upgrade`. |
-| Swift `.automatic` | Browse for Apple peer Wi-Fi for up to four seconds, then use the Rust automatic policy. | Continue looking for peer Wi-Fi after starting on BLE or LAN. A radio session can also probe the LAN. |
-| Android `AUTO` | Try Wi-Fi Aware, then BLE, allowing five seconds for each before LAN discovery. | Continue looking for Wi-Fi Aware after starting on BLE or LAN. A radio session can also probe the LAN. |
+| Swift `.automatic` | Browse for Apple peer Wi-Fi for up to four seconds, then use the Rust automatic policy. | Continue trying the enabled upgrades after starting on BLE or LAN. A radio session can also probe the LAN. |
+| Android `AUTO` | Try Wi-Fi Aware, then BLE, allowing five seconds for each before LAN discovery. | Continue trying the enabled upgrades after starting on BLE or LAN. A radio session can also probe the LAN. |
 
 The client repeats unsuccessful background searches after 15 seconds. It stops searching a medium while an upgrade to that medium is active. Close the session to stop its searches. These operations can activate radios, so existing applications retain LAN discovery until they explicitly select automatic mode. An explicit radio selection confines discovery to that radio.
 
@@ -83,14 +91,39 @@ session.send(b"next slide").await?;
 println!("Current path is {}", session.path().as_str());
 ```
 
-The path values are `ble`, `lan` and `peer-wifi`. The last value identifies the platform Wi-Fi adapter. On Apple devices the operating system can choose an existing Wi-Fi network even when peer-to-peer access is enabled.
+The path values are `lan`, `ble`, `l2cap`, `classic`, `peer-wifi`, `wifi-direct`, `hotspot`, `webrtc` and `nearby`. The value `peer-wifi` covers Apple peer Wi-Fi and Wi-Fi Aware. The value `nearby` is an application-supplied link. On Apple devices the operating system can choose an existing Wi-Fi network even when peer-to-peer access is enabled.
+
+### Choosing upgrades
+
+The mobile adapters try Wi-Fi methods and Bluetooth channels separately. A session that moves from GATT to L2CAP therefore keeps looking for Wi-Fi. The defaults avoid methods that interrupt the user.
+
+| Platform | Enabled by default | Opt in |
+| --- | --- | --- |
+| Android | Wi-Fi Aware, Wi-Fi Direct, L2CAP | Hotspot, Classic, WebRTC |
+| iOS and macOS | Peer Wi-Fi, L2CAP | Hotspot (iOS client), WebRTC |
+
+```java
+nearby.setUpgrades(EnumSet.of(Transport.WIFI_AWARE, Transport.WIFI_DIRECT, Transport.HOTSPOT, Transport.WEBRTC));
+nearby.setIceServers("stun:stun.example.org:3478"); // Optional.
+```
+
+```swift
+let device = try Nearby(directory: privateDirectory, upgrades: [.peerWiFi, .l2cap, .webRTC])
+```
+
+Use the same set on both devices, before advertising or connecting. A host declines a method that it has not enabled.
+
+* **Hotspot** asks the client’s user to approve the network and can disconnect the client from its current Wi-Fi. An iOS app needs the Hotspot Configuration capability.
+* **Classic** requires the host to be discoverable or already paired in system settings. The application requests discoverability through Android’s `ACTION_REQUEST_DISCOVERABLE`. Bluetooth inquiry reduces available radio time.
+* **WebRTC** contacts no server unless the application supplies one. Without a STUN server, it can only connect peers whose addresses are directly reachable. With one, the peers may connect across separate networks, so the path is no longer evidence of proximity. TURN relays that require credentials are unsupported.
 
 ### How a client compares paths
 
 The client measures three consecutive 1,024-byte datagram echoes over the candidate connection. A missing or incorrect reply fails the probe. It compares their median round-trip time with the original QUIC connection’s smoothed round-trip time, which reflects traffic on the active path.
 
 * A new path normally needs to reduce that time by more than 20 percent. This margin limits switching in response to small timing fluctuations.
-* When choosing between a LAN and a new peer Wi-Fi path, the client prefers peer Wi-Fi if its measured time is at most 110 percent of the current value plus one millisecond.
+* When choosing between a LAN and a new direct Wi-Fi path, the client prefers peer Wi-Fi, Wi-Fi Direct or a hotspot if its measured time is at most 110 percent of the current value plus one millisecond.
+* A Bluetooth channel can replace only another Bluetooth path. Its round trip may be short while its capacity remains far below that of Wi-Fi.
 * BLE can establish the first session and remain available for recovery. It is never selected as a performance upgrade.
 
 The comparison estimates responsiveness. It cannot guarantee the highest sustained transfer rate. For instance, a BLE link may have a short round trip for a command and limited capacity for a file. The upgrade adds a second layer of QUIC framing and encryption. Each implementation should measure the resulting throughput on its target devices.
@@ -105,6 +138,7 @@ The [Swift package](../bindings/Package.swift) targets iOS 16 and macOS 13 or la
 
 ```sh
 rustup target add aarch64-apple-ios
+# Use --features bluetooth,webrtc to include WebRTC.
 IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo rustc --locked --release -p openprox-native \
   --target aarch64-apple-ios --features bluetooth --crate-type staticlib
 ```
@@ -136,7 +170,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 sh bindings/android/build.sh
 ```
 
-The script builds the native dependencies and assembles an AAR under `bindings/android/build/outputs/aar`. Include the AAR in the application. The [manifest](../bindings/android/src/main/AndroidManifest.xml) declares the radio permissions. Request the applicable runtime permissions before calling the API. On Android 12 and later, Bluetooth requires connect permission plus scan permission for the client or advertise permission for the host. Android 13 and later uses nearby Wi-Fi devices permission for Wi-Fi Aware. Earlier versions may require precise location. The declarations assume the app does not derive physical location from scan results. Check Android's [Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions) and [Wi-Fi Aware requirements](https://developer.android.com/develop/connectivity/wifi/wifi-aware) for the target SDK.
+Set `OPENPROX_FEATURES=webrtc` to include WebRTC. The script builds the native dependencies and assembles an AAR under `bindings/android/build/outputs/aar`. Include the AAR in the application. The [manifest](../bindings/android/src/main/AndroidManifest.xml) declares the radio permissions. Request the applicable runtime permissions before calling the API. On Android 12 and later, Bluetooth requires connect permission plus scan permission for the client or advertise permission for the host. Android 13 and later uses nearby Wi-Fi devices permission for Wi-Fi Aware, Wi-Fi Direct and hotspots. Earlier versions may require precise location. The declarations assume the app does not derive physical location from scan results. Check Android's [Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions) and [Wi-Fi Aware requirements](https://developer.android.com/develop/connectivity/wifi/wifi-aware) for the target SDK.
 
 Run blocking calls on a worker thread. The host uses `nearby.advertise("classroom", mode)`, presents `service.invite()` privately and calls `service.accept()`. A client can send a command as follows.
 
@@ -187,6 +221,47 @@ The host registers a Bonjour service of type `_opx-link._udp` with instance name
 
 The publisher and subscriber use service name `opx-` followed by the same 32 lowercase hexadecimal digits. The subscriber sends the single byte `01` through the discovery session. The publisher requests a network for that peer and replies with `01`. The subscriber then requests the corresponding network. Each side binds a UDP socket to that network and uses the peer's scoped IPv6 address and port 49872. Each datagram carries one packet. The discovery exchange is public. OpenProx authenticates and encrypts the session over this path.
 
+### L2CAP channel
+
+A Bluetooth Low Energy L2CAP channel carries a byte stream between two applications. The host opens a channel listener without link-layer encryption, and the OS assigns it a 16-bit port called a PSM. The host advertises the primary service below.
+
+| GATT object | UUID | Value |
+| --- | --- | --- |
+| Service | `d1775ac0-b855-4ea7-b48e-237d631e9b01` | Advertise and discover |
+| Identifier | `d1775ac0-b855-4ea7-b48e-237d631e9b02` | The 16 raw identifier bytes |
+| Port | `d1775ac0-b855-4ea7-b48e-237d631e9b03` | The PSM as two big-endian bytes |
+
+The client reads and checks the identifier, reads the port and opens a channel to it. Each direction then carries a sequence of packets. Every packet follows a two-byte big-endian length from 1 to 1,200. A receiver closes the channel on any other length. The GATT service above serves only for discovery and is separate from the GATT packet service.
+
+### Bluetooth Classic
+
+The host publishes an insecure RFCOMM service record. Its UUID consists of the 16 identifier bytes with the version field set to 8 and the variant bits set to `10`, as [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562#section-5.8) specifies. The client tries bonded devices first and then devices found by inquiry. A matching service record selects the host. Packets use the same length prefix as L2CAP. “Insecure” refers to Bluetooth link security. The QUIC handshake encrypts the session and authenticates both peers.
+
+### Path offers
+
+A client uses a path offer to request a method that needs setup. It opens a new bidirectional QUIC stream on the original session, and this stream carries a single exchange. Application data never uses these streams.
+
+1. The client writes a one-byte length, that many ASCII bytes naming the method and up to 65,536 bytes of method data. It then finishes its side of the stream.
+2. To accept, the host prepares the path, writes `00` followed by up to 65,536 bytes of method data and finishes. Any other first byte, or an empty reply, declines the offer. The reference client waits up to 25 seconds.
+3. The peers establish the new link and run the [path upgrade](#path-upgrade-extension) over it.
+
+Each side permits two concurrent bidirectional streams. One is stream 0 and the other carries an offer.
+
+| Method name | Client data | Host data |
+| --- | --- | --- |
+| `wifi-direct`, `hotspot` | Empty | Network details, as described below |
+| `webrtc` | SDP offer in UTF-8 | SDP answer in UTF-8 |
+
+**Network details** contain the network name and then the passphrase, each as a one-byte length from 1 to 64 followed by UTF-8 text. The host’s private IPv4 address follows as four bytes and its UDP port as two big-endian bytes. Nothing follows the port.
+
+**Wi-Fi Direct.** The host creates a temporary group with a random name and passphrase, and becomes the group owner. The client joins with those credentials, so neither user enters a code. The host declines if another application already has a group.
+
+**Hotspot.** The host starts an Android local-only hotspot, which provides no internet access. The client joins through the operating system’s approval prompt.
+
+On both networks the host binds a UDP socket to its address on the temporary network and accepts packets from the first sender. Each datagram carries one packet. The host removes the network after its last peer leaves.
+
+**WebRTC.** The client creates one unordered data channel named `openprox` with zero retransmissions. Each description includes every ICE candidate, because the peers exchange no later candidates. Each binary message carries one packet.
+
 ### Path upgrade extension
 
 An upgrade adds a packet path to a live session. It does not create a second application session. The original QUIC connection continues to provide message ordering, retransmission, stream state and application datagrams. The new path carries the original encrypted packets inside QUIC datagrams on an independently authenticated connection.
@@ -201,12 +276,12 @@ The reference implementation keeps a bounded queue of 64 outgoing packets per se
 
 ### Operational limits
 
-The Rust adapter uses a 32-packet queue per direction. A full incoming queue drops the incoming packet. The direct profile disables path MTU probing, requests a 60-second idle timeout and uses ten-second keepalives. The Rust BLE host supports one advertised service per process and up to eight client links. The Android Wi-Fi Aware publisher has one active data path at a time. Background execution, radio coexistence and access permissions depend on the OS. A public identifier cannot establish physical distance or prevent discovery interference.
+The Rust adapter uses a 32-packet queue per direction. A full incoming queue drops the incoming packet. The direct profile disables path MTU probing, requests a 60-second idle timeout and uses ten-second keepalives. The Rust BLE host supports one advertised service per process and up to eight client links. The Android Wi-Fi Aware publisher has one active data path at a time. Each of the other mobile adapters accepts up to eight peers. A WebRTC path drops packets while more than 256 KiB is queued. Background execution, radio coexistence and access permissions depend on the OS. A public identifier cannot establish physical distance or prevent discovery interference.
 
 ### Verification
 
-Run `cargo test --locked --workspace --all-features` on a supported development host. The direct tests transfer data without opening IP sockets and exercise both 20-byte and 180-byte GATT values. After building the Bluetooth-enabled native library on macOS, run `sh bindings/tests/mobile.sh` with a JDK and Xcode. This test connects a Swift host to a Java client through pipes that simulate Bluetooth values.
+Run `cargo test --locked --workspace --all-features` on a supported development host. The direct tests transfer data without opening IP sockets and exercise both 20-byte and 180-byte GATT values. After building the Bluetooth-enabled native library on macOS, run `sh bindings/tests/mobile.sh` with a JDK and Xcode. This test connects a Swift host to a Java client through pipes that simulate GATT values, then through a loopback stream that uses the L2CAP framing. It also exercises the Wi-Fi packet loop over UDP.
 
-Run `cargo test --locked --test upgrade -- --include-ignored` with multicast available to include the automatic LAN upgrade case. The tests use simulated radio links and exercise a continuous 1 MiB stream, failed probes, revocation and recovery after silent packet loss. Run `python3 bindings/tests/upgrade.py` against the release native library to check mobile bridge cancellation and path reporting.
+Run `cargo test --locked --all-features --test upgrade -- --include-ignored` with multicast available to include the automatic LAN upgrade case. The tests use simulated radio links, plus a WebRTC connection between two local peers, and exercise a continuous 1 MiB stream, failed probes, revocation and recovery after silent packet loss. Run `python3 bindings/tests/upgrade.py` against the release native library to check mobile bridge cancellation and path reporting.
 
 For an over-the-air check, use two physical devices with no common access point. Select one explicit radio on both ends to exclude fallback. Pair, exchange a command and acknowledgment, reconnect by name after a restart, then revoke the client and confirm the next connection fails. Repeat with each device as host where the hardware supports both roles. Record the device models, OS versions, transport, time to first connection and subsequent round trips separately.

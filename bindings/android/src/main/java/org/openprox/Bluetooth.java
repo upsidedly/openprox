@@ -125,7 +125,7 @@ final class Bluetooth extends Nearby.Radio {
         @Override public void onScanFailed(int error) { fail("BLE scan failed " + error); }
     };
 
-    private static final class Central extends BluetoothGattCallback {
+    static final class Central extends BluetoothGattCallback {
         private final BlockingQueue<byte[]> replies = new ArrayBlockingQueue<>(4);
         private static final byte[] ERROR = new byte[0], OK = {1};
         int limit = 20;

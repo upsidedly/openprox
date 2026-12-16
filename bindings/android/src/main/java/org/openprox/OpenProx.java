@@ -5,6 +5,8 @@ import java.io.IOException;
 import java.io.FileInputStream;
 import java.io.OutputStream;
 import java.io.InterruptedIOException;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -24,14 +26,24 @@ public final class OpenProx implements AutoCloseable {
         Handle create(String op, String input, String option) throws IOException {
             return new Handle(ByteBuffer.wrap(invoke(id, op, input.getBytes(UTF_8), option)).getInt());
         }
+        /** Also reports the text that accompanies a new handle. */
+        Handle create(String op, Consumer<String> text) throws IOException {
+            byte[] result = invoke(id, op, EMPTY, "");
+            text.accept(new String(result, 4, result.length - 4, UTF_8));
+            return new Handle(ByteBuffer.wrap(result).getInt());
+        }
         void upgrade(Handle candidate) throws IOException {
             invoke(id, "upgrade", EMPTY, Integer.toUnsignedString(candidate.id));
         }
         Handle create(String op) throws IOException { return create(op, "", ""); }
-        byte[] bytes(String op, byte[] input) throws IOException {
-            byte[] result = invoke(id, op, input, "");
+        byte[] bytes(String op, byte[] input, String option) throws IOException {
+            byte[] result = invoke(id, op, input, option);
             return Arrays.copyOfRange(result, 4, result.length);
         }
+        byte[] bytes(String op, byte[] input, Handle other) throws IOException {
+            return bytes(op, input, Integer.toUnsignedString(other.id));
+        }
+        byte[] bytes(String op, byte[] input) throws IOException { return bytes(op, input, ""); }
         byte[] bytes(String op) throws IOException { return bytes(op, EMPTY); }
         @Override public void close() { release(id); }
     }
@@ -59,9 +71,16 @@ public final class OpenProx implements AutoCloseable {
     public static final class Service implements AutoCloseable {
         private final Handle host;
         private final Path path;
-        Service(Handle host, Path path) { this.host = host; this.path = path; }
+        private final Function<Handle, Path> paths;
+        Service(Handle host, Path path) { this(host, path, session -> null); }
+        Service(Handle host, Path path, Function<Handle, Path> paths) {
+            this.host = host; this.path = path; this.paths = paths;
+        }
         public String invite() throws IOException { return new String(host.bytes("invite"), UTF_8); }
-        public Session accept() throws IOException { return new Session(host.create("accept"), null); }
+        public Session accept() throws IOException {
+            Handle session = host.create("accept");
+            return new Session(session, paths.apply(session));
+        }
         @Override public void close() { if (path != null) path.close(); host.close(); }
     }
 

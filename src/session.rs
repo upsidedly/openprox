@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::{sync::Mutex, time::timeout};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use crate::{Error, PeerId, Result};
@@ -15,6 +16,34 @@ fn codec() -> LengthDelimitedCodec {
     LengthDelimitedCodec::builder()
         .max_frame_length(MAX_MESSAGE)
         .new_codec()
+}
+
+const MAX_OFFER: usize = 64 * 1024;
+// Starting a Wi-Fi group can take several seconds on a phone.
+const OFFER_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// An authenticated request to prepare another path for this session.
+pub struct PathOffer {
+    kind: String,
+    body: Vec<u8>,
+    tx: SendStream,
+}
+impl PathOffer {
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+    /// Accept, returning the parameters the client needs to reach this path.
+    pub async fn answer(mut self, body: &[u8]) -> Result<()> {
+        if body.len() > MAX_OFFER {
+            return Err(Error::TooLarge);
+        }
+        self.tx.write_all(&[0]).await?;
+        self.tx.write_all(body).await?;
+        self.tx.finish().map_err(|_| Error::Closed)
+    }
 }
 
 /// An authorized connection. Send and receive may run concurrently.
@@ -52,6 +81,57 @@ impl Session {
 
     pub fn peer(&self) -> PeerId {
         self.remote
+    }
+
+    /// Ask the peer to prepare a path on `kind` and return its answer. The exchange
+    /// uses its own bidirectional stream, so it never mixes with application data.
+    pub async fn request_path(&self, kind: &str, body: &[u8]) -> Result<Vec<u8>> {
+        if kind.is_empty() || kind.len() > 32 || body.len() > MAX_OFFER {
+            return Err(Error::TooLarge);
+        }
+        let exchange = async {
+            let (mut tx, mut rx) = self.connection.open_bi().await?;
+            tx.write_all(&[kind.len() as u8]).await?;
+            tx.write_all(kind.as_bytes()).await?;
+            tx.write_all(body).await?;
+            tx.finish().map_err(|_| Error::Closed)?;
+            let mut reply = rx
+                .read_to_end(MAX_OFFER + 1)
+                .await
+                .map_err(|_| Error::InvalidOffer)?;
+            match reply.first() {
+                Some(0) => Ok(reply.split_off(1)),
+                _ => Err(Error::Denied),
+            }
+        };
+        timeout(OFFER_TIMEOUT, exchange)
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    /// Wait for the peer's next path request. Dropping the offer declines it.
+    pub async fn next_offer(&self) -> Result<PathOffer> {
+        loop {
+            let (tx, mut rx) = self.connection.accept_bi().await?;
+            let read = timeout(Duration::from_secs(5), rx.read_to_end(MAX_OFFER + 33)).await;
+            let Ok(Ok(bytes)) = read else { continue };
+            let Some((&len, rest)) = bytes.split_first() else {
+                continue;
+            };
+            let len = len as usize;
+            if !(1..=32).contains(&len) || rest.len() < len {
+                continue;
+            }
+            let (kind, body) = rest.split_at(len);
+            let Ok(kind) = std::str::from_utf8(kind) else {
+                continue;
+            };
+            return Ok(PathOffer {
+                kind: kind.into(),
+                body: body.into(),
+                tx,
+            });
+        }
     }
 
     /// Queue one reliable, ordered message. Await an application reply for delivery confirmation.

@@ -147,3 +147,92 @@ async fn auto_finds_a_lan_after_bluetooth_pairing() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn path_offers_are_separate_from_application_streams() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir()?;
+        let a = Nearby::open(dir.path().join("a"))?;
+        let b = Nearby::open(dir.path().join("b"))?;
+        let service = b.direct("room")?;
+        for path in [
+            Path::Classic,
+            Path::L2cap,
+            Path::WifiDirect,
+            Path::Hotspot,
+            Path::WebRtc,
+        ] {
+            let link = Wire::new(a.open_path(path)?, service.open_path(path)?, 0);
+            let client = link.client.pair(&service.invite()?).await?;
+            let host = service.accept().await?;
+            assert_eq!((client.path(), host.path()), (path, path));
+            assert!(client.request_path("x", &[0; 65537]).await.is_err());
+            host.send(b"application").await?;
+            let (reply, offer) = tokio::join!(client.request_path("hotspot", b"hello"), async {
+                let offer = host.next_offer().await?;
+                assert_eq!((offer.kind(), offer.body()), ("hotspot", &b"hello"[..]));
+                offer.answer(b"answer").await
+            });
+            offer?;
+            assert_eq!(reply?, b"answer");
+            // An unanswered offer is a refusal, and leaves the session usable.
+            let (reply, offer) = tokio::join!(client.request_path("hotspot", b""), async {
+                host.next_offer().await.map(drop)
+            });
+            offer?;
+            assert!(matches!(reply, Err(openprox::Error::Denied)));
+            assert_eq!(client.recv().await?, &b"application"[..]);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[cfg(feature = "webrtc")]
+#[tokio::test]
+async fn webrtc_carries_a_live_session_and_falls_back() -> Result<()> {
+    timeout(Duration::from_secs(60), async {
+        let dir = tempfile::tempdir()?;
+        let a = Nearby::open(dir.path().join("a"))?;
+        let b = Nearby::open(dir.path().join("b"))?;
+        let service = b.direct("room")?;
+        let original = Wire::new(a.open_bluetooth_link()?, service.open_bluetooth_link()?, 40);
+        let client = Arc::new(original.client.pair(&service.invite()?).await?);
+        let host = Arc::new(service.accept().await?);
+        let mut send = client.open_stream().await?;
+        send.write_all(b"begin").await?;
+        let mut read = host.accept_stream().await?;
+        read.read_exact(&mut [0; 5]).await?;
+
+        let mut tasks = JoinSet::new();
+        let peer = host.clone();
+        let service = Arc::new(service);
+        let listener = service.clone();
+        tasks.spawn(async move { listener.serve_webrtc(&peer, &[]).await });
+        let (device, session) = (a.clone(), client.clone());
+        let upgrade = tokio::spawn(async move { device.hold_webrtc(&session, &[]).await });
+        while client.path() != Path::WebRtc || host.path() != Path::WebRtc {
+            assert!(!upgrade.is_finished(), "{:?}", upgrade.await);
+            sleep(Duration::from_millis(20)).await;
+        }
+        original.online.store(false, Ordering::Release);
+        let body = vec![42; 1024 * 1024];
+        let mut received = vec![0; body.len()];
+        tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(send.write_all(&body).await?) },
+            async { Ok(read.read_exact(&mut received).await?) }
+        )?;
+        assert_eq!(body, received);
+
+        // Cancelling the holder tears down the data channel.
+        original.online.store(true, Ordering::Release);
+        upgrade.abort();
+        while client.path() != Path::Bluetooth || host.path() != Path::Bluetooth {
+            sleep(Duration::from_millis(20)).await;
+        }
+        client.send(b"still here").await?;
+        assert_eq!(host.recv().await?, &b"still here"[..]);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

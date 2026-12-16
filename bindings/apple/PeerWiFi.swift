@@ -50,12 +50,13 @@ final class WiFiPath: @unchecked Sendable {
         defer { browser.cancel() }
         for try await endpoint in matches {
             let path = WiFiPath(NWConnection(to: endpoint, using: parameters()), link)
-            queue.async { path.start() }
+            path.begin()
             return path
         }
         throw CancellationError()
     }
 
+    func begin() { queue.async { self.start() } }
     func start() {
         connection.stateUpdateHandler = { [weak self] state in
             switch state {

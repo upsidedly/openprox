@@ -118,9 +118,17 @@ impl Nearby {
         DirectLink::with_kind(self.clone(), None, crate::Path::Bluetooth)
     }
 
-    /// Attach one verified Google Nearby Connections endpoint.
+    /// Attach an application-provided packet link.
     pub fn open_nearby_link(&self) -> Result<DirectLink> {
-        DirectLink::with_kind(self.clone(), None, crate::Path::Nearby)
+        self.open_path(crate::Path::Nearby)
+    }
+
+    /// Attach a platform path. LAN uses a separate UDP socket.
+    pub fn open_path(&self, kind: crate::Path) -> Result<DirectLink> {
+        if kind == crate::Path::Lan {
+            return Err(crate::Error::InvalidAddress);
+        }
+        DirectLink::with_kind(self.clone(), None, kind)
     }
 
     /// Prepare a client for a platform-managed link, without creating any IP sockets.

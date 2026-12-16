@@ -11,6 +11,7 @@ package openprox
 import "C"
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"unsafe"
 )
@@ -61,8 +62,21 @@ type Connections struct{ resource }
 type SendStream struct{ resource }
 type ReceiveStream struct{ resource }
 
-// NearbyLink carries whole packets over one verified Nearby Connections endpoint.
+// NearbyLink carries whole packets over one application-supplied path.
 type NearbyLink struct{ resource }
+
+func (r resource) webrtc(s *Session, ice []string) error {
+	_, _, err := r.call("webrtc", []byte(strings.Join(ice, "\n")), strconv.FormatUint(uint64(s.id), 10))
+	return err
+}
+
+// HoldWebRTC offers a path to a host running ServeWebRTC and blocks until that path ends.
+func (d *Nearby) HoldWebRTC(s *Session, iceServers ...string) error { return d.webrtc(s, iceServers) }
+
+// ServeWebRTC answers a session's offers. It returns an error when the session closes.
+func (s *Service) ServeWebRTC(session *Session, iceServers ...string) error {
+	return s.webrtc(session, iceServers)
+}
 
 func (d *Nearby) DiscoveryHint(invitationOrName string) ([]byte, error) {
 	_, hint, err := d.call("hint", []byte(invitationOrName), "")

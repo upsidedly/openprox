@@ -8,9 +8,7 @@ OpenProx defines a common procedure for these tasks. One application offers a na
 
 Version 1 is experimental. In automatic mode, OpenProx can start a session over Bluetooth Low Energy and move it to peer-to-peer Wi-Fi while a transfer is in progress. The client verifies the new path and measures its round-trip time before switching. The application keeps the same session and open streams.
 
-Both devices must support a common connection method. The built-in methods are Apple peer-to-peer Wi-Fi, Android Wi-Fi Aware, Bluetooth Low Energy and an existing IPv4 local area network (LAN). Applications opt into automatic mode because scanning and advertising may require operating system permissions. Calls with no transport argument use the LAN.
-
-Applications can also use [Google Nearby Connections](docs/google-nearby.md) to establish the link. Google’s SDK discovers peers and can move traffic to a higher-bandwidth connection, such as a temporary Wi-Fi hotspot. OpenProx authenticates each peer, checks its access to the named service and carries messages, files and live streams over that link. Both applications must implement the OpenProx protocol.
+Both devices must support a common connection method. OpenProx implements each one directly on operating system interfaces or open standards. Bluetooth Low Energy, L2CAP channels, Bluetooth Classic, Apple peer-to-peer Wi-Fi and Android Wi-Fi Aware can start a session without a router, as can an existing IPv4 local area network (LAN). Wi-Fi Direct, a temporary Wi-Fi hotspot and WebRTC can take over a session that is already running. Support [varies by platform](docs/routerless.md#choosing-a-connection-method). Applications opt into automatic mode because scanning and advertising may require operating system permissions. Calls with no transport argument use the LAN.
 
 [Usage guide](docs/usage.md) · [Routerless connections](docs/routerless.md) · [Rust implementation](src/lib.rs) · [Language bindings](bindings/README.md) · [MIT license](LICENSE)
 
@@ -77,7 +75,7 @@ If a client has saved a different host key for the requested service, it must re
 
 ### 2. Finding the host
 
-Discovery depends on the available connection method. The following procedure applies to a LAN. The [direct link specification](docs/routerless.md) covers the built-in radios. The [Nearby Connections profile](docs/google-nearby.md) specifies how to discover a service and exchange packets through Google’s SDK. All paths use the same identity, invitation, authentication and authorization rules.
+Discovery depends on the available connection method. The following procedure applies to a LAN. The [direct link specification](docs/routerless.md) covers the built-in radios. All paths use the same identity, invitation, authentication and authorization rules.
 
 #### LAN discovery
 

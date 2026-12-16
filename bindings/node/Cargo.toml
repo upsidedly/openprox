@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [features]
 bluetooth = ["openprox-bridge/bluetooth"]
+webrtc = ["openprox-bridge/webrtc"]
 
 [dependencies]
 openprox-bridge = { path = "../bridge" }
