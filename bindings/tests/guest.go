@@ -33,7 +33,7 @@ func main() {
 	device := must(opx.Open(os.Args[1]))
 	defer device.Close()
 	service := must(device.Listen("local", "127.0.0.1:0"))
-	if must(service.Invite()) == "" || must(service.Address()) == "" {
+	if must(service.HasBluetooth()) || must(service.Invite()) == "" || must(service.Address()) == "" {
 		panic("missing host details")
 	}
 	check(service.Close())

@@ -1,0 +1,5 @@
+module COpenProx {
+    header "openprox.h"
+    link "openprox_native"
+    export *
+}

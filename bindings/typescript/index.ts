@@ -6,6 +6,7 @@ const native: {
 } = require("./openprox.node");
 
 const cleanup = new FinalizationRegistry<number>((id) => native.close(id));
+export const Transport = { LAN: "", Bluetooth: "ble", Auto: "auto" } as const;
 type Payload = string | Uint8Array;
 
 class Resource {
@@ -54,6 +55,7 @@ export class Nearby extends Resource {
 
 export class Service extends Resource {
   async invite(): Promise<string> { return (await this.call("invite")).data.toString(); }
+  async hasBluetooth(): Promise<boolean> { return (await this.call("bluetooth")).data[0] === 1; }
   async address(): Promise<string> { return (await this.call("address")).data.toString(); }
   async accept(): Promise<Session> { return new Session(await this.call("accept")); }
 }

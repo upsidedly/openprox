@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use openprox::{Invitation, Nearby, Session};
+use openprox::{Invitation, Nearby, Session, Transport};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
@@ -19,7 +19,16 @@ async fn main() -> Result<()> {
     if !matches!(mode.as_str(), "ping" | "stream" | "live") {
         bail!("mode must be ping, stream or live");
     }
-    let device = Nearby::open(directory)?;
+    let transport = match env::var("OPENPROX_TRANSPORT").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("lan") => Transport::Lan,
+        Ok("ble") => Transport::Bluetooth,
+        Ok("auto") => Transport::Auto,
+        _ => bail!("OPENPROX_TRANSPORT must be lan, ble or auto"),
+    };
+    if transport != Transport::Lan && env::var_os("OPENPROX_ADDR").is_some() {
+        bail!("unset OPENPROX_ADDR when using Bluetooth or automatic discovery");
+    }
+    let device = Nearby::open(directory)?.with_transport(transport);
     let address: Option<SocketAddr> = env::var("OPENPROX_ADDR")
         .ok()
         .map(|s| s.parse())
@@ -31,19 +40,30 @@ async fn main() -> Result<()> {
                 Some(_) => bail!("IPv4 required"),
                 None => device.advertise(name).await?,
             };
+            let listener = match (service.local_addr(), service.has_bluetooth()) {
+                (Ok(addr), false) => addr.to_string(),
+                (Ok(addr), true) => format!("{addr} and Bluetooth LE"),
+                (Err(openprox::Error::NoLan), true) => "Bluetooth LE".to_owned(),
+                (Err(e), _) => return Err(e.into()),
+            };
             eprintln!(
-                "Listening on {}. Share privately within 120 s.\n{}",
-                service.local_addr()?,
+                "Listening on {listener}. Share privately within 120 s.\n{}",
                 service.invite()?.encode()
             );
             loop {
                 let session = service.accept().await?;
+                if mode == "ping" {
+                    tokio::spawn(async move {
+                        if let Err(e) = receive(&session, "ping").await {
+                            eprintln!("Disconnected ({e})");
+                        }
+                    });
+                    continue;
+                }
                 if let Err(e) = receive(&session, mode).await {
                     eprintln!("Disconnected ({e})");
                 }
-                if mode != "ping" {
-                    break;
-                }
+                break;
             }
         }
         "pair" => {
@@ -85,7 +105,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        _ => bail!("expected host, pair, connect or follow (mDNS ping only)"),
+        _ => bail!("expected host, pair, connect or follow (discovery and ping only)"),
     }
     Ok(())
 }

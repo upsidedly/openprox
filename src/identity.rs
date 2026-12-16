@@ -139,6 +139,7 @@ fn read_pin(path: &Path) -> Result<Option<PeerId>> {
 /// A persistent local device. Use a separate private directory on each device.
 #[derive(Clone)]
 pub struct Nearby {
+    pub(crate) transport: crate::Transport,
     pub(crate) key: Arc<CertifiedKey>,
     id: PeerId,
     root: PathBuf,
@@ -172,7 +173,12 @@ impl Nearby {
         let der = PrivatePkcs8KeyDer::from(bytes.to_vec());
         let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der.into())?;
         let key = Arc::new(CertifiedKey::new(vec![cert], signing));
-        Ok(Self { key, id, root })
+        Ok(Self {
+            key,
+            id,
+            root,
+            transport: Default::default(),
+        })
     }
 
     pub fn id(&self) -> PeerId {

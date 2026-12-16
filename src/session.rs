@@ -19,6 +19,7 @@ fn codec() -> LengthDelimitedCodec {
 
 /// An authorized connection. Send and receive may run concurrently.
 pub struct Session {
+    pub(crate) radio: Option<tokio_util::sync::DropGuard>,
     _endpoint: Endpoint,
     pub(crate) connection: Connection,
     remote: PeerId,
@@ -37,6 +38,7 @@ impl Session {
         let _ = tx.set_priority(10);
         Self {
             _endpoint: endpoint,
+            radio: None,
             connection,
             remote,
             tx: Mutex::new(FramedWrite::new(tx, codec())),
@@ -102,6 +104,9 @@ impl Session {
     }
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"done");
+        if let Some(guard) = &self.radio {
+            guard.token().cancel();
+        }
     }
 }
 

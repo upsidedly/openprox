@@ -1,6 +1,8 @@
 # Using OpenProx
 
-## Local demonstration
+The examples use the LAN by default. For devices without a shared network, see [routerless connections](routerless.md) for the Bluetooth terminal example, radio requirements and mobile APIs.
+
+## LAN demonstration
 
 Use a recent stable Rust toolchain and a native C compiler for AWS-LC. Cargo needs access to dependencies for the first build unless cached. Run the following from the project root, keeping each device’s private directory separate.
 
@@ -28,7 +30,7 @@ cargo run --example nearby -- .openprox/phone connect classroom ping
 
 Replace `connect` with `follow` for a continuous one-second ping. Stop and restart the host with its original directory. The guest can discover the new port and reconnect with its existing key. Stop with Ctrl-C.
 
-**If multicast is blocked**, prefix both commands with `OPENPROX_ADDR=127.0.0.1:47381` for a local test. On two devices use the host’s actual private IPv4 address and an available UDP port on both ends. This mode skips discovery and retains authentication. Allow local network access if prompted. A network that blocks peer UDP needs a different network. The fixed-address demo supports `pair` and `connect`. The Rust API also has `follow_at`.
+**If multicast is blocked**, prefix both commands with `OPENPROX_ADDR=127.0.0.1:47381` for a local test. On two devices use the host’s actual private IPv4 address and an available UDP port on both ends. This mode skips discovery and retains authentication. Allow local network access if prompted. If the network also blocks peer UDP, use a direct radio link. The fixed-address demo supports `pair` and `connect`. The Rust API also has `follow_at`.
 
 ### Move bytes
 

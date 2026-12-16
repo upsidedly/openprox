@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+bluetooth = ["openprox-bridge/bluetooth"]
+
 [dependencies]
 openprox-bridge = { path = "../bridge" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

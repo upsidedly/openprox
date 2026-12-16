@@ -48,6 +48,7 @@ def exchange(host, listener):
 def case(command):
     with tempfile.TemporaryDirectory() as tmp, Nearby.open(Path(tmp) / "host") as host:
         with host.advertise("interop", "127.0.0.1:0") as listener:
+            assert not listener.has_bluetooth()
             args = [*command, str(Path(tmp) / "guest"), listener.address()]
             with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                 def expire():

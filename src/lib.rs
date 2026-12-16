@@ -1,4 +1,4 @@
-//! OpenProx v1 — direct, mutually authenticated sessions on a local network.
+//! OpenProx v1 — direct, mutually authenticated sessions over a LAN or a direct radio link.
 //!
 //! Start a [Nearby] device in its own private directory. Call [Nearby::advertise]
 //! and share a [Service::invite] result privately. On the second device call
@@ -6,7 +6,52 @@
 //! to re-establish broken connections. See the README for the wire protocol.
 #![forbid(unsafe_code)]
 
+#[cfg(all(
+    feature = "bluetooth",
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux"
+    )
+))]
+mod bluetooth;
+mod direct;
+#[cfg(not(all(
+    feature = "bluetooth",
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux"
+    )
+)))]
+mod bluetooth {
+    use super::*;
+    fn unsupported() -> Error {
+        Error::Radio("enable the bluetooth feature on a supported platform".into())
+    }
+    pub async fn start(_: service::Acceptor) -> Result<()> {
+        Err(unsupported())
+    }
+    pub async fn dial(_: &Nearby, _: &str, _: Option<&Invitation>, _: PeerId) -> Result<Session> {
+        Err(unsupported())
+    }
+}
+
+/// Bluetooth is opt-in. Explicit IPv4 addresses always select the LAN.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    #[default]
+    Lan,
+    Bluetooth,
+    /// Advertise on available media. Try LAN discovery before Bluetooth.
+    Auto,
+}
+
 mod discovery;
+pub use direct::{DirectLink, MAX_PACKET};
+pub use discovery::discovery_id;
 mod identity;
 mod service;
 mod session;
@@ -30,6 +75,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("packet must contain 1 to 1200 bytes")]
+    InvalidPacket,
+    #[error("invalid or out-of-order Bluetooth fragment")]
+    InvalidFragment,
+    #[error("this operation requires a client link")]
+    WrongRole,
+    #[error("this service has no LAN socket")]
+    NoLan,
+    #[error("radio unavailable: {0}")]
+    Radio(String),
     #[error("expected 1–48 lowercase ASCII letters, digits or hyphens")]
     InvalidName,
     #[error("malformed OpenProx invitation")]
@@ -73,7 +128,13 @@ pub enum Error {
 const DEADLINE: Duration = Duration::from_secs(5);
 
 impl Nearby {
-    /// Find the invited host using mDNS and remember it on success.
+    pub fn with_transport(&self, transport: Transport) -> Self {
+        let mut device = self.clone();
+        device.transport = transport;
+        device
+    }
+
+    /// Find the invited host and remember it on success.
     pub async fn pair(&self, invite: &Invitation) -> Result<Session> {
         self.dial(&invite.name, Some(invite), None).await
     }
@@ -91,19 +152,47 @@ impl Nearby {
         self.dial(name, None, Some(addr)).await
     }
 
+    pub(crate) fn expected_host(&self, name: &str, invite: Option<&Invitation>) -> Result<PeerId> {
+        match (self.paired_host(name)?, invite) {
+            (Some(id), Some(inv)) if id != inv.host => Err(Error::PinConflict),
+            (_, Some(inv)) => Ok(inv.host),
+            (Some(id), None) => Ok(id),
+            (None, None) => Err(Error::Unpaired),
+        }
+    }
+
     async fn dial(
         &self,
         name: &str,
         invite: Option<&Invitation>,
         addr: Option<SocketAddr>,
     ) -> Result<Session> {
-        let pin = self.paired_host(name)?;
-        let host = match (pin, invite) {
-            (Some(id), Some(inv)) if id != inv.host => return Err(Error::PinConflict),
-            (_, Some(inv)) => inv.host,
-            (Some(id), None) => id,
-            (None, None) => return Err(Error::Unpaired),
+        let host = self.expected_host(name, invite)?;
+        if addr.is_none() && self.transport == Transport::Bluetooth {
+            return bluetooth::dial(self, name, invite, host).await;
+        }
+        let (endpoint, conn) = match self.lan(name, host, addr).await {
+            Ok(pair) => pair,
+            Err(
+                Error::Unavailable
+                | Error::Discovery(_)
+                | Error::Connection(quinn::ConnectionError::TimedOut)
+                | Error::Io(_),
+            ) if addr.is_none() && self.transport == Transport::Auto => {
+                return bluetooth::dial(self, name, invite, host).await;
+            }
+            Err(e) => return Err(e),
         };
+        self.admission(endpoint, conn, name, invite, host, DEADLINE)
+            .await
+    }
+
+    async fn lan(
+        &self,
+        name: &str,
+        host: PeerId,
+        addr: Option<SocketAddr>,
+    ) -> Result<(Endpoint, quinn::Connection)> {
         let targets = match addr {
             Some(SocketAddr::V4(a)) if a.port() != 0 && discovery::local(*a.ip()) => {
                 vec![SocketAddr::V4(a)]
@@ -134,8 +223,19 @@ impl Nearby {
             }
         }
         drop(attempts);
-        let conn = connection.ok_or(last)?;
-        let (tx, rx) = timeout(DEADLINE, async {
+        Ok((endpoint, connection.ok_or(last)?))
+    }
+
+    pub(crate) async fn admission(
+        &self,
+        endpoint: Endpoint,
+        conn: quinn::Connection,
+        name: &str,
+        invite: Option<&Invitation>,
+        host: PeerId,
+        deadline: Duration,
+    ) -> Result<Session> {
+        let (tx, rx) = timeout(deadline, async {
             let (mut tx, mut rx) = conn.open_bi().await?;
             tx.write_all(&[name.len() as u8]).await?;
             tx.write_all(name.as_bytes()).await?;
@@ -152,7 +252,7 @@ impl Nearby {
         })
         .await
         .map_err(|_| Error::Timeout)??;
-        if pin.is_none() {
+        if invite.is_some() {
             self.remember(name, &host)?;
         }
         Ok(Session::new(endpoint, conn, host, tx, rx))

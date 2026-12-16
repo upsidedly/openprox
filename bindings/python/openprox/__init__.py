@@ -8,6 +8,12 @@ import weakref
 from pathlib import Path
 
 
+class Transport:
+    LAN = ""
+    BLUETOOTH = "ble"
+    AUTO = "auto"
+
+
 class OpenProxError(Exception):
     """An operation failed or its resource was closed."""
 
@@ -90,6 +96,9 @@ class Nearby(_Resource):
 
 
 class Service(_Resource):
+    def has_bluetooth(self) -> bool:
+        return _call(self._handle, "bluetooth")[1] == bytes([1])
+
     def address(self) -> str:
         return _call(self._handle, "address")[1].decode()
 

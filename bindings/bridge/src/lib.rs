@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::BoxStream};
-use openprox::{Invitation, Nearby, Service, Session};
+use openprox::{DirectLink, Invitation, Nearby, Service, Session, Transport};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -21,7 +21,8 @@ type Sessions = BoxStream<'static, openprox::Result<Session>>;
 
 enum Object {
     Device(Nearby),
-    Listener(Service),
+    Link(Box<DirectLink>),
+    Listener(Box<Service>),
     Connection(Box<Session>),
     Follow(AsyncMutex<Sessions>),
     Reader(AsyncMutex<quinn::RecvStream>),
@@ -99,7 +100,51 @@ pub async fn call(handle: u32, op: &str, data: &[u8], option: &str) -> Result<Re
 async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Result<Reply> {
     use Object::*;
     let text = || from_utf8(data);
+    let selected;
+    let (object, option) = match (object, option, op) {
+        (Device(d), "ble" | "auto", "advertise" | "pair" | "connect" | "follow") => {
+            selected = Device(d.with_transport(if option == "ble" {
+                Transport::Bluetooth
+            } else {
+                Transport::Auto
+            }));
+            (&selected, "")
+        }
+        _ => (object, option),
+    };
     match (object, op) {
+        (Device(d), "link") => return register(Link(Box::new(d.open_link()?))),
+        (Device(d), "hint") => {
+            let input = text()?;
+            let hint = if input.contains('.') {
+                let inv: Invitation = input.parse()?;
+                openprox::discovery_id(inv.service(), &inv.host())
+            } else {
+                openprox::discovery_id(
+                    input,
+                    &d.paired_host(input)?
+                        .context("pair with this service first")?,
+                )
+            };
+            return bytes(hint);
+        }
+        (Listener(s), "hint") => return bytes(s.discovery_id()),
+        (Listener(s), "link") => return register(Link(Box::new(s.open_link()?))),
+        (Listener(s), "bluetooth") => return bytes([s.has_bluetooth() as u8]),
+        (Link(l), "pull") => return bytes(l.pull().await?),
+        (Link(l), "poll") => return bytes(l.try_pull()?.unwrap_or_default()),
+        (Link(l), "push") => l.push(data)?,
+        (Link(l), "fragment") => {
+            return bytes(l.fragment(*data.first().context("frame size required")?)?);
+        }
+        (Link(l), "ingest") => l.ingest(data)?,
+        (Link(l), "pair") => {
+            return register(Connection(Box::new(l.pair(&text()?.parse()?).await?)));
+        }
+        (Link(l), "connect") => return register(Connection(Box::new(l.connect(text()?).await?))),
+        (Device(d), "advertise") if option == "direct" => {
+            return register(Listener(Box::new(d.direct(text()?)?)));
+        }
         (Device(d), "id") => return bytes(d.id()),
         (Device(d), "advertise") => {
             let name = text()?;
@@ -109,7 +154,7 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
                 let addr: SocketAddrV4 = option.parse()?;
                 d.listen(name, *addr.ip(), addr.port()).await?
             };
-            return register(Listener(listener));
+            return register(Listener(Box::new(listener)));
         }
         (Device(d), "pair") => {
             let invitation: Invitation = text()?.parse()?;

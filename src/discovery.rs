@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 
 use crate::{Error, PeerId, Result};
 
@@ -18,9 +18,13 @@ impl Drop for Discovery {
 
 // Avoid broadcasting the invitation, service name or long-term device key.
 // This is a stable lookup hint, never an authorization decision.
-fn hint(name: &str, key: &PeerId) -> String {
+pub fn discovery_id(name: &str, key: &PeerId) -> [u8; 16] {
     let hash = digest(&SHA256, &[key.as_slice(), name.as_bytes()].concat());
-    B64.encode(&hash.as_ref()[..16])
+    hash.as_ref()[..16].try_into().unwrap()
+}
+
+fn hint(name: &str, key: &PeerId) -> String {
+    B64.encode(discovery_id(name, key))
 }
 
 pub(crate) fn local(ip: Ipv4Addr) -> bool {
@@ -28,8 +32,18 @@ pub(crate) fn local(ip: Ipv4Addr) -> bool {
 }
 
 impl Discovery {
-    pub fn announce(name: &str, key: &PeerId, port: u16) -> Result<Self> {
+    fn lan() -> Result<Self> {
         let daemon = Self(ServiceDaemon::new()?);
+        // Only browse and publish on interfaces eligible for the LAN profile.
+        // An answer on loopback or IPv6 can resolve the instance before any
+        // usable A record arrives, suppressing the subsequent IPv4 query.
+        daemon.0.disable_interface(IfKind::LoopbackV4)?;
+        daemon.0.disable_interface(IfKind::IPv6)?;
+        Ok(daemon)
+    }
+
+    pub fn announce(name: &str, key: &PeerId, port: u16) -> Result<Self> {
+        let daemon = Self::lan()?;
         let id = hint(name, key);
         let props = [("v", "1"), ("id", id.as_str())];
         let instance = format!("opx-{port}-{}", &id[..8]);
@@ -47,7 +61,7 @@ impl Discovery {
     }
 
     pub async fn resolve(name: &str, key: &PeerId) -> Result<Vec<SocketAddr>> {
-        let daemon = Self(ServiceDaemon::new()?);
+        let daemon = Self::lan()?;
         let events = daemon.0.browse(TYPE)?;
         let id = hint(name, key);
         while let Ok(event) = events.recv_async().await {

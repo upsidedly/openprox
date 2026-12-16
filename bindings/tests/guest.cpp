@@ -14,7 +14,7 @@ int main(int argc, char** argv) {
     Nearby device(argv[1]);
     {
         auto local = device.advertise("local", "127.0.0.1:0");
-        check(!local.address().empty() && !local.invite().empty());
+        check(!local.has_bluetooth() && !local.address().empty() && !local.invite().empty());
     }
     {
         auto first = device.pair(invitation, argv[2]);

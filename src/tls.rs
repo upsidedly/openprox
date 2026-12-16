@@ -166,3 +166,24 @@ impl ClientCertVerifier for Guest {
         Ok(ClientCertVerified::assertion())
     }
 }
+
+fn radio_transport() -> Arc<TransportConfig> {
+    let mut config = transport();
+    let c = Arc::get_mut(&mut config).unwrap();
+    c.max_idle_timeout(Some(super::direct::RADIO_TIMEOUT.try_into().unwrap()))
+        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .initial_rtt(Duration::from_secs(2))
+        .mtu_discovery_config(None);
+    config
+}
+
+pub(crate) fn direct_client(device: &Nearby, host: PeerId) -> Result<quinn::ClientConfig> {
+    let mut c = client(device, host)?;
+    c.transport_config(radio_transport());
+    Ok(c)
+}
+pub(crate) fn direct_server(device: &Nearby) -> Result<quinn::ServerConfig> {
+    let mut c = server(device)?;
+    c.transport_config(radio_transport());
+    Ok(c)
+}

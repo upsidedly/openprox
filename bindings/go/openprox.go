@@ -15,6 +15,12 @@ import (
 	"unsafe"
 )
 
+const (
+	LAN       = ""
+	Bluetooth = "ble"
+	Auto      = "auto"
+)
+
 type resource struct{ id C.uint32_t }
 
 func (r resource) Close() error {
@@ -68,7 +74,7 @@ func (d *Nearby) Advertise(name string) (*Service, error) {
 	return d.Listen(name, "")
 }
 
-// Listen binds an IPv4 address without mDNS. Port zero selects a free port.
+// Listen selects a transport or binds an IPv4 address without mDNS. Port zero selects a free port.
 func (d *Nearby) Listen(name, address string) (*Service, error) {
 	r, _, err := d.call("advertise", []byte(name), address)
 	if err != nil {
@@ -107,7 +113,12 @@ func (d *Nearby) Revoke(name string, peer []byte) error {
 	return err
 }
 
-func (s *Service) Invite() (string, error)     { b, err := s.get("invite"); return string(b), err }
+func (s *Service) Invite() (string, error) { b, err := s.get("invite"); return string(b), err }
+func (s *Service) HasBluetooth() (bool, error) {
+	b, err := s.get("bluetooth")
+	return len(b) == 1 && b[0] == 1, err
+}
+
 func (s *Service) Address() (string, error)    { b, err := s.get("address"); return string(b), err }
 func (s *Service) Accept() (*Session, error)   { return s.session("accept", "", "") }
 func (c *Connections) Next() (*Session, error) { return c.session("next", "", "") }

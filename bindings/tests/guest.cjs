@@ -10,6 +10,7 @@ async function run() {
   const device = await Nearby.open(directory);
   const local = await device.advertise("local", "127.0.0.1:0");
   const pending = local.accept();
+  assert.equal(await local.hasBluetooth(), false);
   assert.ok(await local.invite());
   assert.ok(await local.address());
   local.close();

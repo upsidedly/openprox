@@ -7,6 +7,11 @@
 #include <utility>
 
 namespace openprox {
+namespace transport {
+inline constexpr auto lan = "";
+inline constexpr auto bluetooth = "ble";
+inline constexpr auto automatic = "auto";
+}
 namespace detail {
 struct Result {
     uint32_t handle;
@@ -84,6 +89,7 @@ class Service final : public detail::Resource {
 public:
     using Resource::Resource;
     std::string invite() const { return call("invite").data; }
+    bool has_bluetooth() const { return call("bluetooth").data.at(0) == 1; }
     std::string address() const { return call("address").data; }
     Session accept() const { return Session(call("accept")); }
 };

@@ -1,6 +1,6 @@
 # Language bindings
 
-The four bindings use the [Rust implementation](../src/lib.rs) in the application process. TypeScript uses a Node-API addon. Python, Go and C++ share a native library through a C interface. Both adapters use the same code for discovery, key storage, pairing, reconnection and data transfer. Neither adapter starts a background service.
+The bindings use the [Rust implementation](../src/lib.rs) in the application process. TypeScript uses a Node-API addon. Python, Go, C++, Swift and Java use a common C interface. Swift adds an Apple peer-to-peer Wi-Fi adapter. Java adds Android Wi-Fi Aware and Bluetooth adapters. See the [mobile setup guide](../docs/routerless.md#mobile-applications) for build and permission requirements.
 
 ## Build from source
 
@@ -17,6 +17,19 @@ npm --prefix bindings/typescript run build
 ```
 
 Each device needs its own private identity directory. The host opens the directory, advertises a service, creates an invitation and passes it to the intended client through a trusted channel. The client calls `pair` once and can use `connect` on subsequent launches. Pairing returns a live session. An invitation is a short-lived credential and should stay out of logs, shell arguments and version control.
+
+## Transport selection
+
+The default is LAN discovery. To include Bluetooth, add `--features bluetooth` to the two Cargo build commands above and rebuild the Node package after compiling its addon. Use the same transport argument for advertising and connecting. The [radio guide](../docs/routerless.md) describes requirements and selection order.
+
+| Binding | Bluetooth host | Automatic client after pairing | Host Bluetooth status |
+| --- | --- | --- | --- |
+| Python | `device.advertise(name, Transport.BLUETOOTH)` | `device.connect(name, Transport.AUTO)` | `service.has_bluetooth()` |
+| TypeScript | `await device.advertise(name, Transport.Bluetooth)` | `await device.connect(name, Transport.Auto)` | `await service.hasBluetooth()` |
+| Go | `device.Listen(name, openprox.Bluetooth)` | `device.ConnectAt(name, openprox.Auto)` | `service.HasBluetooth()` |
+| C++ | `device.advertise(name, openprox::transport::bluetooth)` | `device.connect(name, openprox::transport::automatic)` | `service.has_bluetooth()` |
+
+Import `Transport` alongside `Nearby` in Python and TypeScript. The same second argument applies to `pair` and `follow` (Go uses `PairAt` and `FollowAt`). A Bluetooth-only service has no IPv4 address. Querying its address returns an error.
 
 ## Python
 

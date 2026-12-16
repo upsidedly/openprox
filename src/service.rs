@@ -17,25 +17,80 @@ use crate::{
 
 type Gate = Arc<Mutex<Option<(Instant, Zeroizing<[u8; 16]>)>>>;
 
-/// A listening service. Drop to stop accepting new connections.
-pub struct Service {
-    name: String,
-    device: Nearby,
+#[derive(Clone)]
+pub(crate) struct Acceptor {
+    pub(crate) name: String,
+    pub(crate) device: Nearby,
     gate: Gate,
-    endpoint: Endpoint,
+    sender: mpsc::Sender<Result<Session>>,
+    pub(crate) stop: tokio_util::sync::CancellationToken,
+}
+impl Acceptor {
+    pub(crate) fn link(&self) -> Result<crate::DirectLink> {
+        crate::DirectLink::open(self.device.clone(), Some(self.clone()))
+    }
+}
+
+/// Incoming LAN and direct links share the same trust records and single-use invitation.
+pub struct Service {
+    pub(crate) acceptor: Acceptor,
+    bluetooth: bool,
+    endpoint: Option<Endpoint>,
     sessions: tokio::sync::Mutex<mpsc::Receiver<Result<Session>>>,
     _discovery: Option<Discovery>,
-    worker: tokio::task::JoinHandle<()>,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.worker.abort();
+        self.acceptor.stop.cancel();
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
     }
 }
 
 impl Nearby {
+    /// Create a service for platform adapters without opening a LAN port.
+    pub fn direct(&self, name: &str) -> Result<Service> {
+        validate(name)?;
+        let (sender, sessions) = mpsc::channel(16);
+        Ok(Service {
+            acceptor: Acceptor {
+                name: name.into(),
+                device: self.clone(),
+                gate: Gate::default(),
+                sender,
+                stop: Default::default(),
+            },
+            bluetooth: false,
+            endpoint: None,
+            sessions: tokio::sync::Mutex::new(sessions),
+            _discovery: None,
+            worker: None,
+        })
+    }
+
     pub async fn advertise(&self, name: &str) -> Result<Service> {
+        use crate::Transport::*;
+        let mut service = match self.transport {
+            Lan => return self.lan_service(name).await,
+            Bluetooth => self.direct(name)?,
+            Auto => match self.lan_service(name).await {
+                Ok(s) => s,
+                Err(Error::Discovery(_) | Error::Io(_)) => self.direct(name)?,
+                Err(e) => return Err(e),
+            },
+        };
+        match crate::bluetooth::start(service.acceptor.clone()).await {
+            Ok(()) => service.bluetooth = true,
+            Err(e) if service.endpoint.is_none() => return Err(e),
+            Err(_) => {}
+        }
+        Ok(service)
+    }
+
+    async fn lan_service(&self, name: &str) -> Result<Service> {
         let mut service = self.listen(name, Ipv4Addr::UNSPECIFIED, 0).await?;
         service._discovery = Some(Discovery::announce(
             name,
@@ -47,45 +102,43 @@ impl Nearby {
 
     /// Bind without multicast discovery. Port zero selects an available port.
     pub async fn listen(&self, name: &str, ip: Ipv4Addr, port: u16) -> Result<Service> {
-        validate(name)?;
+        let mut service = self.direct(name)?;
         if !ip.is_unspecified() && !crate::discovery::local(ip) {
             return Err(Error::InvalidAddress);
         }
         let endpoint = Endpoint::server(tls::server(self)?, (ip, port).into())?;
-        let gate = Gate::default();
-        let (sender, sessions) = mpsc::channel(16);
-        let worker = tokio::spawn(serve(
-            self.clone(),
-            name.to_owned(),
-            endpoint.clone(),
-            gate.clone(),
-            sender,
+        service.worker = Some(tokio::spawn(
+            service.acceptor.clone().serve(endpoint.clone(), DEADLINE),
         ));
-        Ok(Service {
-            name: name.into(),
-            device: self.clone(),
-            gate,
-            endpoint,
-            sessions: tokio::sync::Mutex::new(sessions),
-            _discovery: None,
-            worker,
-        })
+        service.endpoint = Some(endpoint);
+        Ok(service)
     }
 }
 
 impl Service {
+    pub fn has_bluetooth(&self) -> bool {
+        self.bluetooth
+    }
+    pub fn discovery_id(&self) -> [u8; 16] {
+        crate::discovery_id(&self.acceptor.name, &self.acceptor.device.id())
+    }
+    /// Attach one independently addressed radio peer.
+    pub fn open_link(&self) -> Result<crate::DirectLink> {
+        self.acceptor.link()
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.endpoint.local_addr()?)
+        Ok(self.endpoint.as_ref().ok_or(Error::NoLan)?.local_addr()?)
     }
 
     /// Issue a one-use invitation valid for two minutes, replacing any outstanding one.
     pub fn invite(&self) -> Result<Invitation> {
         let token = Zeroizing::new(random()?);
-        *self.gate.lock().unwrap() =
+        *self.acceptor.gate.lock().unwrap() =
             Some((Instant::now() + Duration::from_secs(120), token.clone()));
         Ok(Invitation {
-            name: self.name.clone(),
-            host: self.device.id(),
+            name: self.acceptor.name.clone(),
+            host: self.acceptor.device.id(),
             token,
         })
     }
@@ -100,32 +153,36 @@ impl Service {
     }
 }
 
-async fn serve(
-    device: Nearby,
-    name: String,
-    endpoint: Endpoint,
-    gate: Gate,
-    sender: mpsc::Sender<Result<Session>>,
-) {
-    let mut jobs = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
-            request = endpoint.accept() => {
-                let Some(request) = request else { break };
-                if jobs.len() >= 32 || !matches!(request.remote_address(), SocketAddr::V4(a) if crate::discovery::local(*a.ip())) {
-                    request.refuse();
-                    continue;
-                }
-                let (device,name,endpoint,gate,sender) = (device.clone(), name.clone(), endpoint.clone(), gate.clone(), sender.clone());
-                jobs.spawn(async move {
-                    let Ok(Ok(conn)) = timeout(DEADLINE, request).await else { return };
-                    match timeout(DEADLINE, admit(device, &name, gate, endpoint, conn)).await {
-                        Ok(Ok(session)) => { let _ = sender.send(Ok(session)).await; }
-                        Ok(Err(e @ (Error::Io(_) | Error::Identity))) => { let _ = sender.send(Err(e)).await; }
-                        _ => {}
+impl Acceptor {
+    pub(crate) async fn serve(self, endpoint: Endpoint, deadline: Duration) {
+        let Self {
+            device,
+            name,
+            gate,
+            sender,
+            stop,
+        } = self;
+        let mut jobs = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stop.cancelled()=>break,
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
+                request = endpoint.accept() => {
+                    let Some(request) = request else { break };
+                    if jobs.len() >= 32 || !matches!(request.remote_address(), SocketAddr::V4(a) if crate::discovery::local(*a.ip())) {
+                        request.refuse();
+                        continue;
                     }
-                });
+                    let (device,name,endpoint,gate,sender) = (device.clone(), name.clone(), endpoint.clone(), gate.clone(), sender.clone());
+                    jobs.spawn(async move {
+                        let Ok(Ok(conn)) = timeout(deadline, request).await else { return };
+                        match timeout(deadline, admit(device, &name, gate, endpoint, conn)).await {
+                            Ok(Ok(session)) => { let _ = sender.send(Ok(session)).await; }
+                            Ok(Err(e @ (Error::Io(_) | Error::Identity))) => { let _ = sender.send(Err(e)).await; }
+                            _ => {}
+                        }
+                    });
+                }
             }
         }
     }

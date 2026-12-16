@@ -9,3 +9,11 @@ __pycache__/
 *.egg-info/
 *.pk8
 .DS_Store
+
+.swiftpm/
+.build/
+.gradle/
+.cxx/
+local.properties
+bindings/android/build/
+bindings/android/src/main/jniLibs/

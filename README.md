@@ -1,14 +1,14 @@
 # OpenProx
 
-The Open Proximity Communication Protocol (OpenProx) is an application-layer protocol for direct, encrypted communication between devices on a local network. It gives developers a common way to find a nearby application, authorize a connection and exchange data in real time.
+The Open Proximity Communication Protocol (OpenProx) lets applications on nearby devices discover one another, establish an encrypted connection and exchange data directly. The devices can communicate without internet access or a shared Wi-Fi router.
 
-Even when two devices share a Wi-Fi network, their applications still need to locate each other and decide which connections to accept. One way to solve both problems is to have each application connect to a known server that authenticates the devices and forwards their traffic. If that server is remote, an internet outage can interrupt communication between devices in the same room.
+A local interaction often depends on a remote service. For example, a phone and a computer may both connect to a server that identifies the devices and forwards messages between them. An internet outage can then interrupt communication between two devices in the same room. A direct connection removes that dependency, but leaves applications responsible for finding the intended device and verifying its identity.
 
-OpenProx standardizes how applications perform these tasks locally. One application offers a named service. The other uses a private invitation to connect for the first time. After this initial pairing, it can reconnect by name. Neither step requires an internet connection, a central directory or a relay.
+OpenProx defines a common procedure for these tasks. One application offers a named service. The other uses a private invitation to connect for the first time. After pairing, it can reconnect by name, even if the devices use a different network or radio.
 
-Version 1 of OpenProx targets IPv4 local area networks (LANs) that permit direct communication over the User Datagram Protocol (UDP). This document describes the experimental specification and its reference implementation.
+Version 1 is experimental. The reference implementation uses an existing IPv4 local area network (LAN) by default. When the devices have no network in common, applications can select Bluetooth Low Energy, Apple peer-to-peer Wi-Fi or Android Wi-Fi Aware. Both devices must support the selected method.
 
-[Usage guide](docs/usage.md) · [Rust implementation](src/lib.rs) · [TypeScript, Python, Go and C++ APIs](bindings/README.md) · [MIT license](LICENSE)
+[Usage guide](docs/usage.md) · [Routerless connections](docs/routerless.md) · [Rust implementation](src/lib.rs) · [Language bindings](bindings/README.md) · [MIT license](LICENSE)
 
 ## How a session works
 
@@ -17,7 +17,7 @@ The **host** offers a service and the **client** initiates a connection to it. A
 Consider a presentation application that offers a service called `classroom`. A controller needs to find the presentation application and obtain permission to send commands. Each device has a pair of cryptographic keys. It shares its public key as an identifier and uses its private key to prove that the identifier belongs to it.
 
 1. **Pairing begins with an invitation.** The presentation application creates a single-use invitation. The user transfers it privately to the controller, for example by scanning a QR code. The invitation contains the service name, the host’s public key and a one-time secret called a token.
-2. **Discovery locates the host.** The controller queries the local network for OpenProx services. It uses information from the invitation to select a matching announcement and obtain an IP address and port.
+2. **Discovery locates the host.** The controller uses information from the invitation to recognize the host’s announcement. On a LAN it learns the host’s address and port. Over Bluetooth it identifies the radio service that carries the connection.
 3. **Authentication verifies each device.** The applications establish an encrypted connection. Each proves that it holds the private key corresponding to its public key. The controller checks that the host’s public key matches the invitation before sending the token.
 4. **Authorization grants access to the service.** The host checks the token and records the controller’s public key. Once the host confirms access, the controller saves the host’s key. The session is ready for application data.
 
@@ -33,7 +33,7 @@ The applications define what `next slide` means. OpenProx delivers the bytes. An
 
 ## Choosing how to send data
 
-OpenProx uses [QUIC](https://www.rfc-editor.org/rfc/rfc9000.html), an encrypted transport protocol that runs over UDP. QUIC can carry several independent byte streams over one connection. It also supports [datagrams](https://www.rfc-editor.org/rfc/rfc9221.html), individual updates that the transport sends without retransmitting lost data. Applications can use all three delivery methods below in the same session.
+OpenProx uses [QUIC](https://www.rfc-editor.org/rfc/rfc9000.html), an encrypted transport protocol. On IP networks, the User Datagram Protocol (UDP) carries QUIC packets. On Bluetooth, OpenProx divides each packet into smaller pieces and reassembles it at the receiver. QUIC can carry several independent byte streams over one connection. It also supports [datagrams](https://www.rfc-editor.org/rfc/rfc9221.html), individual updates that the transport sends without retransmitting lost data. Applications can use all three delivery methods below in the same session.
 
 | Data | What the receiver gets | Example |
 | --- | --- | --- |
@@ -71,7 +71,11 @@ The token expires after 120 seconds, measured by the host’s monotonic clock. I
 
 If a client has saved a different host key for the requested service, it must reject the invitation. Replacing that association requires the user to explicitly remove it first.
 
-### 2. Finding the host on the network
+### 2. Finding the host
+
+Discovery depends on the available connection method. The following procedure applies to a LAN. The [direct link specification](docs/routerless.md) defines how to locate a host and deliver packets over each radio. All paths use the same identity, invitation, authentication and authorization rules.
+
+#### LAN discovery
 
 The invitation tells the client which host to trust. To send packets to that host, the client also needs its current IP address and UDP port. Discovery is the process of finding those two values.
 
@@ -108,7 +112,7 @@ Anyone on the network can copy a public announcement. A match tells the client w
 
 ### 3. Authenticating the connection
 
-The client opens a QUIC version 1 connection to the selected address. QUIC uses [Transport Layer Security (TLS) 1.3](https://www.rfc-editor.org/rfc/rfc9001.html) to secure the connection. During the opening exchange, called the handshake, the peers agree on the application protocol, establish encryption keys and prove possession of their respective private keys.
+The client opens a QUIC version 1 connection over the selected path. QUIC uses [Transport Layer Security (TLS) 1.3](https://www.rfc-editor.org/rfc/rfc9001.html) to secure the connection. During the opening exchange, called the handshake, the peers agree on the application protocol, establish encryption keys and prove possession of their respective private keys.
 
 | Handshake parameter | Required value | Purpose |
 | --- | --- | --- |
@@ -182,7 +186,7 @@ The first host reply is part of OpenProx. The second is an acknowledgment define
 
 ## Reference implementation settings
 
-The [Rust implementation](src/lib.rs) uses [Quinn](https://docs.rs/quinn/latest/quinn/) for QUIC. The following settings describe its behavior. Other implementations can choose different operational limits while preserving the wire format.
+The [Rust implementation](src/lib.rs) uses [Quinn](https://docs.rs/quinn/latest/quinn/) for QUIC. The following settings describe its default LAN behavior. The [direct link settings](docs/routerless.md) account for smaller frames and longer round trips. Other implementations can choose different operational limits while preserving the wire format.
 
 | Component | Rust behavior |
 | --- | --- |
@@ -208,7 +212,7 @@ One optimized build on an Apple M4 Pro running macOS 27.2 and Rust 1.97.1 produc
 | 95th percentile round trip | 105.5 µs |
 | 99th percentile round trip | 116.2 µs |
 
-These results measure local processing and loopback transport. They exclude discovery and the time packets spend on a physical network. Latency between a phone and a laptop over Wi-Fi remains unmeasured.
+These results measure local processing and loopback transport. They exclude discovery and the time packets spend on a physical network. Latency between physical devices over Wi-Fi or Bluetooth remains unmeasured.
 
 In a separate test on the same Mac, two processes discovered each other using mDNS, paired and reconnected. The receiver verified a 3 MiB stream and eight 640-byte datagrams against the original bytes. Delivery of all eight datagrams in this test does not imply a delivery guarantee.
 

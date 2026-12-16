@@ -205,8 +205,13 @@ async fn discover_and_reconnect_by_name() -> Result<()> {
     let invite = advertised.invite()?;
     room.guest.pair(&invite).await?.close();
     advertised.accept().await?;
-    let session = room.guest.connect(NAME).await?;
-    session.send("hello").await?;
-    assert_eq!(advertised.accept().await?.recv().await?, b"hello"[..]);
+    // Each reconnect starts a new multicast browser. A later query must
+    // still resolve a usable endpoint after the initial announcements.
+    for _ in 0..3 {
+        let session = room.guest.connect(NAME).await?;
+        session.send("hello").await?;
+        assert_eq!(advertised.accept().await?.recv().await?, b"hello"[..]);
+        session.close();
+    }
     Ok(())
 }

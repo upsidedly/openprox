@@ -1,0 +1,1 @@
+-keepclasseswithmembernames class org.openprox.OpenProx { native <methods>; }

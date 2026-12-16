@@ -2,14 +2,22 @@
 name = "openprox"
 version = "0.1.0"
 edition = "2024"
-description = "Open Proximity Communication Protocol — direct, paired sessions on a local network"
+description = "Open Proximity Communication Protocol — direct, paired sessions over LAN and nearby radios"
 license = "MIT"
+
+[features]
+bluetooth = ["dep:ble-peripheral-rust", "dep:bluest", "dep:uuid"]
+
+[target.'cfg(any(target_os="macos",target_os="ios",target_os="linux",target_os="windows"))'.dependencies]
+ble-peripheral-rust = { version = "0.2", optional = true }
+bluest = { version = "0.7", optional = true }
+uuid = { version = "1", optional = true }
 
 [dependencies]
 base64 = "0.22"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
 subtle = "2"
 zeroize = "1"
 mdns-sd = "0.23"
