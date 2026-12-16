@@ -32,6 +32,14 @@ func main() {
 	}
 	device := must(opx.Open(os.Args[1]))
 	defer device.Close()
+	direct := must(device.Listen("direct", opx.Direct))
+	equal(must(device.DiscoveryHint(must(direct.Invite()))), must(direct.DiscoveryHint()))
+	packetLink := must(direct.OpenNearbyLink())
+	if packetLink.Push(make([]byte, 1201)) == nil {
+		panic("oversized Nearby packet accepted")
+	}
+	check(packetLink.Close())
+	check(direct.Close())
 	service := must(device.Listen("local", "127.0.0.1:0"))
 	if must(service.HasBluetooth()) || must(service.Invite()) == "" || must(service.Address()) == "" {
 		panic("missing host details")

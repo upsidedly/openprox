@@ -6,7 +6,7 @@ const native: {
 } = require("./openprox.node");
 
 const cleanup = new FinalizationRegistry<number>((id) => native.close(id));
-export const Transport = { LAN: "", Bluetooth: "ble", Auto: "auto" } as const;
+export const Transport = { LAN: "", Bluetooth: "ble", Auto: "auto", Direct: "direct" } as const;
 type Payload = string | Uint8Array;
 
 class Resource {
@@ -32,7 +32,23 @@ class Resource {
   [Symbol.dispose](): void { this.close(); }
 }
 
-export class Nearby extends Resource {
+export class NearbyLink extends Resource {
+  async pull(): Promise<Buffer> { return (await this.call("pull")).data; }
+  async push(packet: Uint8Array): Promise<void> { await this.call("push", packet); }
+  async pair(invitation: string): Promise<Session> { return new Session(await this.call("pair", invitation)); }
+  async connect(name: string): Promise<Session> { return new Session(await this.call("connect", name)); }
+}
+
+class Endpoint extends Resource {
+  async openNearbyLink(): Promise<NearbyLink> {
+    return new NearbyLink(await this.call("link", "nearby"));
+  }
+}
+
+export class Nearby extends Endpoint {
+  async discoveryHint(invitationOrName: string): Promise<Buffer> {
+    return (await this.call("hint", invitationOrName)).data;
+  }
   static async open(directory: string): Promise<Nearby> {
     return new Nearby(await native.call(0, "open", Buffer.from(directory), ""));
   }
@@ -53,7 +69,8 @@ export class Nearby extends Resource {
   async revoke(name: string, peer: Uint8Array): Promise<void> { await this.call("revoke", peer, name); }
 }
 
-export class Service extends Resource {
+export class Service extends Endpoint {
+  async discoveryHint(): Promise<Buffer> { return (await this.call("hint")).data; }
   async invite(): Promise<string> { return (await this.call("invite")).data.toString(); }
   async hasBluetooth(): Promise<boolean> { return (await this.call("bluetooth")).data[0] === 1; }
   async address(): Promise<string> { return (await this.call("address")).data.toString(); }

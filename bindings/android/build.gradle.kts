@@ -14,3 +14,12 @@ android {
         cmake { path = file("src/main/cpp/CMakeLists.txt") }
     }
 }
+
+// Keep the standalone build independent of Play services.
+if (providers.gradleProperty("openproxNearby").orNull == "true") {
+    android.sourceSets.getByName("main").java.srcDir("src/nearby/java")
+    android.sourceSets.matching { it.name == "debug" || it.name == "release" }.configureEach {
+        manifest.srcFile("src/nearby/AndroidManifest.xml")
+    }
+    dependencies { api("com.google.android.gms:play-services-nearby:19.5.1") }
+}

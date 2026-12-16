@@ -9,9 +9,10 @@ Two devices can establish an OpenProx session without joining the same Wi-Fi net
 | iPhone, iPad or Mac with another Apple device | Peer-to-peer Wi-Fi through Network.framework | Swift `.peerToPeer` |
 | Two Android devices with Wi-Fi Aware available | Wi-Fi Aware data path | Java or Kotlin `Nearby.Transport.WIFI_AWARE` |
 | Android, iOS, macOS, Windows or Linux with compatible Bluetooth hardware | Bluetooth Low Energy (BLE) | Bluetooth mode in both applications |
+| Devices with compatible Google Nearby Connections implementations | The SDK selects a shared method and can upgrade it during use | [GoogleNearby in Java, Swift or C++](google-nearby.md) |
 | Devices already on a reachable IPv4 network | UDP over the LAN | Default Rust and desktop APIs, Swift `.lan`, Android `LAN` |
 
-For example, an Android phone can use Bluetooth to control a Mac. An iPhone and a Mac can use Apple peer-to-peer Wi-Fi for a higher-bandwidth connection. Apple peer-to-peer Wi-Fi and Android Wi-Fi Aware use different discovery procedures here. Bluetooth is the common routerless path between the two implementations.
+For example, an Android phone can use Bluetooth to control a Mac. An iPhone and a Mac can use Apple peer-to-peer Wi-Fi for a higher-bandwidth connection. Apple peer-to-peer Wi-Fi and Android Wi-Fi Aware use different discovery procedures here. The built-in Bluetooth adapters share a wire format across platforms. If both applications use the Google adapter, the SDK also negotiates other methods that the devices have in common.
 
 Start with Wi-Fi for files or live audio. The BLE adapter serializes reads and writes, so a large packet can require dozens of radio transactions. It is intended for small messages. Throughput, energy use and latency on physical devices have yet to be measured.
 

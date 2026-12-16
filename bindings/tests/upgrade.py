@@ -8,7 +8,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from openprox import Nearby, OpenProxError, Session, _Resource, _call
+from openprox import Nearby, OpenProxError, Session, Transport, _Resource, _call
 
 
 def forward(source, destination, delay):
@@ -22,7 +22,33 @@ def forward(source, destination, delay):
             return
 
 
-def test_switch():
+def test_nearby():
+    def pump(source, destination):
+        try:
+            while True:
+                destination.push(source.pull())
+        except OpenProxError:
+            return
+
+    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(2) as pool, ExitStack() as stack:
+        device = stack.enter_context(Nearby.open(Path(directory) / "client"))
+        host = stack.enter_context(Nearby.open(Path(directory) / "host"))
+        service = stack.enter_context(host.advertise("mobile", Transport.DIRECT))
+        invitation = service.invite()
+        assert device.discovery_hint(invitation) == service.discovery_hint()
+        for pairing in (True, False):
+            with device.open_nearby_link() as a, service.open_nearby_link() as b:
+                pool.submit(pump, a, b)
+                pool.submit(pump, b, a)
+                with (a.pair(invitation) if pairing else a.connect("mobile")) as session, service.accept() as peer:
+                    assert session.path() == peer.path() == "nearby"
+                    assert device.discovery_hint("mobile") == service.discovery_hint()
+                    session.send(b"pair" if pairing else b"resume")
+                    assert peer.recv() == (b"pair" if pairing else b"resume")
+        print("Nearby pairing, hints and reconnect passed")
+
+
+def test_switch(candidate, expected):
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(5) as pool, ExitStack() as stack:
         device = stack.enter_context(Nearby.open(Path(directory) / "client"))
         host = stack.enter_context(Nearby.open(Path(directory) / "host"))
@@ -43,16 +69,16 @@ def test_switch():
         stack.enter_context(session)
         peer = stack.enter_context(service.accept())
         assert session.path() == peer.path() == "ble"
-        link = wire("", 0)
+        link = wire(candidate, 0)
         pending = pool.submit(_call, session._handle, "upgrade", b"", str(link))
         deadline = time.monotonic() + 5
-        while session.path() != "peer-wifi":
+        while session.path() != expected:
             if pending.done():
                 pending.result()
                 raise AssertionError("candidate was not selected")
             assert time.monotonic() < deadline
             time.sleep(0.01)
-        assert peer.path() == "peer-wifi"
+        assert peer.path() == expected
         session.send(b"after upgrade")
         assert peer.recv() == b"after upgrade"
         session.close()
@@ -65,6 +91,8 @@ def test_switch():
 
 if __name__ == "__main__":
     if "--worker" in sys.argv:
-        test_switch()
+        test_nearby()
+        test_switch("", "peer-wifi")
+        test_switch("nearby", "nearby")
     else:
         subprocess.run([sys.executable, __file__, "--worker"], timeout=20, check=True)

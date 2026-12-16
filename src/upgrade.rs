@@ -33,6 +33,8 @@ pub enum Path {
     Lan,
     Bluetooth,
     PeerWifi,
+    /// Google Nearby Connections selects and may change the underlying medium.
+    Nearby,
 }
 impl Path {
     pub fn as_str(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Path {
             Self::Lan => "lan",
             Self::Bluetooth => "ble",
             Self::PeerWifi => "peer-wifi",
+            Self::Nearby => "nearby",
         }
     }
 }
@@ -486,22 +489,20 @@ impl Session {
         self.route.as_ref().map(|r| r.kind()).unwrap_or(Path::Lan)
     }
 
-    /// Probe an additional platform Wi-Fi link. A successful switch preserves this
+    /// Probe an additional platform Wi-Fi or Nearby Connections link. A successful switch preserves this
     /// session, including streams already open in both directions.
     pub async fn try_upgrade(&self, link: &crate::DirectLink) -> Result<bool> {
         let route = self.route.as_ref().ok_or(Error::WrongRole)?;
         if !route.client
             || link.host
-            || link.kind() != Path::PeerWifi
-            || self.path() == Path::PeerWifi
+            || !matches!(link.kind(), Path::PeerWifi | Path::Nearby)
+            || self.path() == link.kind()
         {
             return Ok(false);
         }
         timeout(SETUP, async {
             let (ep, conn, _) = link.handshake(self.peer()).await?;
-            route
-                .offer(&self.connection, ep, conn, Path::PeerWifi)
-                .await
+            route.offer(&self.connection, ep, conn, link.kind()).await
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -517,7 +518,7 @@ impl Session {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .filter(|p| p.kind == Path::PeerWifi)
+                .filter(|p| p.kind == link.kind())
                 .map(|p| p._cancel.token().clone());
             if let Some(token) = token {
                 tokio::select! {_=token.cancelled()=>{},_=self.connection.closed()=>{}}

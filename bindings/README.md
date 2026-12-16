@@ -2,6 +2,8 @@
 
 The bindings use the [Rust implementation](../src/lib.rs) in the application process. TypeScript uses a Node-API addon. Python, Go, C++, Swift and Java use a common C interface. Swift adds an Apple peer-to-peer Wi-Fi adapter. Java adds Android Wi-Fi Aware and Bluetooth adapters. See the [mobile setup guide](../docs/routerless.md#mobile-applications) for build and permission requirements.
 
+The optional [Google Nearby Connections integration](../docs/google-nearby.md) adds SDK adapters for Java, Swift and C++. Rust, Python, Go, C++ and TypeScript also expose the packet interface for applications that already manage their own Nearby endpoint.
+
 ## Build from source
 
 Run the commands from the repository root. Use a recent stable Rust toolchain and a native C compiler. These instructions assume a standard Cargo target directory on macOS or Linux. The bindings have been exercised on macOS arm64. No registry installation is required for OpenProx itself.
@@ -31,7 +33,7 @@ The default is LAN discovery. To include Bluetooth, add `--features bluetooth` t
 
 Import `Transport` alongside `Nearby` in Python and TypeScript. The same second argument applies to `pair` and `follow` (Go uses `PairAt` and `FollowAt`). A Bluetooth-only service has no IPv4 address. Querying its address returns an error.
 
-Automatic sessions can switch paths without returning a new session object. Inspect the active path using `session.path()` in Rust, Python and C++, `await session.path()` in TypeScript, `session.Path()` in Go, or `session.activePath()` in Swift and Java. These calls distinguish Bluetooth, LAN and platform peer Wi-Fi. See [automatic selection](../docs/routerless.md#automatic-selection) for the comparison policy and fallback behavior.
+Automatic sessions can switch paths without returning a new session object. Inspect the active path using `session.path()` in Rust, Python and C++, `await session.path()` in TypeScript, `session.Path()` in Go, or `session.activePath()` in Swift and Java. These calls return `ble`, `lan`, `peer-wifi` or `nearby`. A Nearby connection can change its underlying radio without changing this value. See [automatic selection](../docs/routerless.md#automatic-selection) for the comparison policy and fallback behavior.
 
 ## Python
 

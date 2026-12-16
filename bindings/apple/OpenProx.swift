@@ -50,7 +50,7 @@ func background<T>(_ operation: @escaping @Sendable () throws -> T) async throws
 }
 
 public final class Nearby: Sendable {
-    private let device: Handle
+    let device: Handle
     public init(directory: URL) throws {
         device = try Handle(0).create("open", directory.path)
     }
@@ -123,10 +123,14 @@ public final class Nearby: Sendable {
     }
 }
 
+protocol LinkLifetime: Sendable { func close() }
+extension WiFiHost: LinkLifetime {}
+extension WiFiPath: LinkLifetime {}
+
 public final class Service: Sendable {
     private let host: Handle
-    private let listener: WiFiHost?
-    init(_ host: Handle, _ listener: WiFiHost?) { self.host = host; self.listener = listener }
+    private let listener: (any LinkLifetime)?
+    init(_ host: Handle, _ listener: (any LinkLifetime)?) { self.host = host; self.listener = listener }
     public func close() { listener?.close(); host.close() }
     deinit { close() }
     public func invite() throws -> String { try String(decoding: host.bytes("invite"), as: UTF8.self) }
@@ -138,9 +142,9 @@ public final class Service: Sendable {
 
 public final class Session: Sendable {
     private let session: Handle
-    private let path: WiFiPath?
+    private let path: (any LinkLifetime)?
     private let upgrades: Task<Void, Never>?
-    init(_ session: Handle, _ path: WiFiPath? = nil, upgrades: Task<Void, Never>? = nil) {
+    init(_ session: Handle, _ path: (any LinkLifetime)? = nil, upgrades: Task<Void, Never>? = nil) {
         self.session = session
         self.path = path
         self.upgrades = upgrades
@@ -159,6 +163,60 @@ public final class Session: Sendable {
     public func recvDatagram() async throws -> Data {
         try await background { [session] in try session.bytes("recv_datagram") }
     }
+    /// A file occupies one stream. The length prefix also covers empty files.
+    public func sendFile(_ source: URL, progress: @Sendable (UInt64) -> Void = { _ in }) async throws {
+        let file = try FileHandle(forReadingFrom: source)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        try file.seek(toOffset: 0)
+        let stream = try await openStream()
+        defer { stream.close() }
+        try await stream.write(withUnsafeBytes(of: size.bigEndian) { Data($0) })
+        var total: UInt64 = 0
+        while total < size {
+            try Task.checkCancellation()
+            let count = Int(min(65536, size - total))
+            guard let data = try file.read(upToCount: count), !data.isEmpty else {
+                throw OpenProxError("File shortened during transfer")
+            }
+            try await stream.write(data)
+            total += UInt64(data.count)
+            progress(total)
+        }
+        try stream.finish()
+    }
+
+    /// The caller owns the output and commits it only on success.
+    public func receiveFile(into output: FileHandle, maxBytes: UInt64,
+                            progress: @Sendable (UInt64) -> Void = { _ in }) async throws -> UInt64 {
+        let stream = try await acceptStream()
+        defer { stream.close() }
+        var header = Data(), total: UInt64 = 0
+        var expected: UInt64?
+        while true {
+            try Task.checkCancellation()
+            let chunk = try await stream.read()
+            if chunk.isEmpty { break }
+            let offset = min(8 - header.count, chunk.count)
+            header.append(chunk.prefix(offset))
+            guard header.count == 8 else { continue }
+            if expected == nil {
+                let size = header.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                guard size <= maxBytes else { throw OpenProxError("File exceeds limit") }
+                expected = size
+            }
+            let data = chunk.dropFirst(offset)
+            guard let expected, UInt64(data.count) <= expected - total else {
+                throw OpenProxError("Excess file data")
+            }
+            try output.write(contentsOf: data)
+            total += UInt64(data.count)
+            progress(total)
+        }
+        guard expected == total else { throw OpenProxError("Truncated file") }
+        return total
+    }
+
     public func openStream() async throws -> SendStream {
         try await background { [session] in try SendStream(session.create("open_stream")) }
     }

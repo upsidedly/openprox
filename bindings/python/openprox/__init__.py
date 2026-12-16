@@ -12,6 +12,7 @@ class Transport:
     LAN = ""
     BLUETOOTH = "ble"
     AUTO = "auto"
+    DIRECT = "direct"
 
 
 class OpenProxError(Exception):
@@ -68,7 +69,31 @@ class _Resource:
         self.close()
 
 
-class Nearby(_Resource):
+class NearbyLink(_Resource):
+    """One verified Nearby Connections endpoint. Forward whole byte payloads."""
+
+    def pull(self) -> bytes:
+        return _call(self._handle, "pull")[1]
+
+    def push(self, packet: bytes) -> None:
+        _call(self._handle, "push", packet)
+
+    def pair(self, invitation: str) -> Session:
+        return Session(_call(self._handle, "pair", invitation)[0])
+
+    def connect(self, name: str) -> Session:
+        return Session(_call(self._handle, "connect", name)[0])
+
+
+class _Endpoint(_Resource):
+    def open_nearby_link(self) -> NearbyLink:
+        return NearbyLink(_call(self._handle, "link", "nearby")[0])
+
+
+class Nearby(_Endpoint):
+    def discovery_hint(self, invitation_or_name: str) -> bytes:
+        return _call(self._handle, "hint", invitation_or_name)[1]
+
     @classmethod
     def open(cls, directory: str | Path) -> Nearby:
         return cls(_call(0, "open", str(directory))[0])
@@ -95,7 +120,10 @@ class Nearby(_Resource):
         _call(self._handle, "revoke", peer, name)
 
 
-class Service(_Resource):
+class Service(_Endpoint):
+    def discovery_hint(self) -> bytes:
+        return _call(self._handle, "hint")[1]
+
     def has_bluetooth(self) -> bool:
         return _call(self._handle, "bluetooth")[1] == bytes([1])
 

@@ -141,6 +141,15 @@ impl Service {
         )
     }
 
+    /// Attach one verified Google Nearby Connections endpoint.
+    pub fn open_nearby_link(&self) -> Result<crate::DirectLink> {
+        crate::DirectLink::with_kind(
+            self.acceptor.device.clone(),
+            Some(self.acceptor.clone()),
+            crate::Path::Nearby,
+        )
+    }
+
     /// Attach one independently addressed radio peer.
     pub fn open_link(&self) -> Result<crate::DirectLink> {
         self.acceptor.link()

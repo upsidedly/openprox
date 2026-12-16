@@ -2,6 +2,10 @@ package org.openprox;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.FileInputStream;
+import java.io.OutputStream;
+import java.io.InterruptedIOException;
+import java.util.function.LongConsumer;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -71,6 +75,51 @@ public final class OpenProx implements AutoCloseable {
         public byte[] recv() throws IOException { return handle.bytes("recv"); }
         public void sendDatagram(byte[] data) throws IOException { handle.bytes("send_datagram", data); }
         public byte[] recvDatagram() throws IOException { return handle.bytes("recv_datagram"); }
+        /** Stream a regular file. Progress counts body bytes handed to QUIC. */
+        public void sendFile(File source, LongConsumer progress) throws IOException {
+            try (FileInputStream input = new FileInputStream(source); SendStream stream = openStream()) {
+                long size = input.getChannel().size(), total = 0;
+                stream.write(ByteBuffer.allocate(8).putLong(size).array());
+                byte[] buf = new byte[65536];
+                while (total < size) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    int n = input.read(buf, 0, (int)Math.min(buf.length, size - total));
+                    if (n < 0) throw new IOException("File shortened during transfer");
+                    stream.write(n == buf.length ? buf : Arrays.copyOf(buf, n));
+                    total += n;
+                    progress.accept(total);
+                }
+                stream.finish();
+            }
+        }
+
+        /** Caller owns the output and commits it only on success. */
+        public long receiveFile(OutputStream output, long maxBytes, LongConsumer progress) throws IOException {
+            try (ReceiveStream stream = acceptStream()) {
+                ByteBuffer header = ByteBuffer.allocate(8);
+                long size = -1, total = 0;
+                while (true) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    byte[] chunk = stream.read();
+                    if (chunk.length == 0) break;
+                    int offset = Math.min(header.remaining(), chunk.length);
+                    header.put(chunk, 0, offset);
+                    if (header.hasRemaining()) continue;
+                    if (size < 0) {
+                        size = header.getLong(0);
+                        if (size < 0 || size > maxBytes) throw new IOException("File exceeds limit");
+                    }
+                    int n = chunk.length - offset;
+                    if (n > size - total) throw new IOException("Excess file data");
+                    output.write(chunk, offset, n);
+                    total += n;
+                    progress.accept(total);
+                }
+                if (size != total) throw new IOException("Truncated file");
+                return total;
+            }
+        }
+
         public SendStream openStream() throws IOException { return new SendStream(handle.create("open_stream")); }
         public ReceiveStream acceptStream() throws IOException { return new ReceiveStream(handle.create("accept_stream")); }
         @Override public void close() { handle.close(); if (path != null) path.close(); }

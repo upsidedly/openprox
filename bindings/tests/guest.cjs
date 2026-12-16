@@ -8,6 +8,12 @@ async function run() {
   const invitation = (await lines[Symbol.asyncIterator]().next()).value;
   lines.close();
   const device = await Nearby.open(directory);
+  const direct = await device.advertise("direct", "direct");
+  assert.deepEqual(await device.discoveryHint(await direct.invite()), await direct.discoveryHint());
+  const packetLink = await direct.openNearbyLink();
+  await assert.rejects(packetLink.push(Buffer.alloc(1201)), /packet/i);
+  packetLink.close();
+  direct.close();
   const local = await device.advertise("local", "127.0.0.1:0");
   const pending = local.accept();
   assert.equal(await local.hasBluetooth(), false);

@@ -119,10 +119,11 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
             } else {
                 d.clone()
             };
-            let link = if data == b"ble" {
-                device.open_bluetooth_link()?
-            } else {
-                device.open_link()?
+            let link = match data {
+                b"ble" => device.open_bluetooth_link()?,
+                b"nearby" => device.open_nearby_link()?,
+                b"" => device.open_link()?,
+                _ => anyhow::bail!("unknown platform link"),
             };
             return register(Link(Box::new(link)));
         }
@@ -142,10 +143,11 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
         }
         (Listener(s), "hint") => return bytes(s.discovery_id()),
         (Listener(s), "link") => {
-            let link = if data == b"ble" {
-                s.open_bluetooth_link()?
-            } else {
-                s.open_link()?
+            let link = match data {
+                b"ble" => s.open_bluetooth_link()?,
+                b"nearby" => s.open_nearby_link()?,
+                b"" => s.open_link()?,
+                _ => anyhow::bail!("unknown platform link"),
             };
             return register(Link(Box::new(link)));
         }

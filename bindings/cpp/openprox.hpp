@@ -11,6 +11,7 @@ namespace transport {
 inline constexpr auto lan = "";
 inline constexpr auto bluetooth = "ble";
 inline constexpr auto automatic = "auto";
+inline constexpr auto direct = "direct";
 }
 namespace detail {
 struct Result {
@@ -86,8 +87,20 @@ public:
     ReceiveStream accept_stream() const { return ReceiveStream(call("accept_stream")); }
 };
 
+class NearbyLink final : public detail::Resource {
+public:
+    using Resource::Resource;
+    std::string pull() const { return call("pull").data; }
+    std::string poll() const { return call("poll").data; }
+    void push(std::string_view bytes) const { call("push", bytes); }
+    Session pair(std::string_view invitation) const { return Session(call("pair", invitation)); }
+    Session connect(std::string_view name) const { return Session(call("connect", name)); }
+};
+
 class Service final : public detail::Resource {
 public:
+    NearbyLink open_nearby_link() const { return NearbyLink(call("link", "nearby")); }
+    std::string discovery_hint() const { return call("hint").data; }
     using Resource::Resource;
     std::string invite() const { return call("invite").data; }
     bool has_bluetooth() const { return call("bluetooth").data.at(0) == 1; }
@@ -104,6 +117,8 @@ public:
 class Nearby final : public detail::Resource {
 public:
     explicit Nearby(std::string_view directory) : Resource(detail::call(0, "open", directory)) {}
+    NearbyLink open_nearby_link() const { return NearbyLink(call("link", "nearby")); }
+    std::string discovery_hint(std::string_view input) const { return call("hint", input).data; }
     std::string id() const { return call("id").data; }
     Service advertise(std::string_view name, const std::string& address = {}) const {
         return Service(call("advertise", name, address));

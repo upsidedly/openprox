@@ -19,6 +19,7 @@ const (
 	LAN       = ""
 	Bluetooth = "ble"
 	Auto      = "auto"
+	Direct    = "direct"
 )
 
 type resource struct{ id C.uint32_t }
@@ -59,6 +60,32 @@ type Session struct{ resource }
 type Connections struct{ resource }
 type SendStream struct{ resource }
 type ReceiveStream struct{ resource }
+
+// NearbyLink carries whole packets over one verified Nearby Connections endpoint.
+type NearbyLink struct{ resource }
+
+func (d *Nearby) DiscoveryHint(invitationOrName string) ([]byte, error) {
+	_, hint, err := d.call("hint", []byte(invitationOrName), "")
+	return hint, err
+}
+func (s *Service) DiscoveryHint() ([]byte, error) { return s.get("hint") }
+func (r resource) nearbyLink() (*NearbyLink, error) {
+	h, _, err := r.call("link", []byte("nearby"), "")
+	if err != nil {
+		return nil, err
+	}
+	return &NearbyLink{h}, nil
+}
+func (d *Nearby) OpenNearbyLink() (*NearbyLink, error)  { return d.nearbyLink() }
+func (s *Service) OpenNearbyLink() (*NearbyLink, error) { return s.nearbyLink() }
+func (l *NearbyLink) Pull() ([]byte, error)             { return l.get("pull") }
+func (l *NearbyLink) Push(packet []byte) error          { return l.put("push", packet) }
+func (l *NearbyLink) Pair(invitation string) (*Session, error) {
+	return l.session("pair", invitation, "")
+}
+func (l *NearbyLink) Connect(name string) (*Session, error) {
+	return l.session("connect", name, "")
+}
 
 func Open(directory string) (*Nearby, error) {
 	r, _, err := resource{}.call("open", []byte(directory), "")
