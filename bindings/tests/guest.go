@@ -40,6 +40,9 @@ func main() {
 	address := os.Args[2]
 	first := must(device.PairAt(scanner.Text(), address))
 	check(first.Send(must(device.ID())))
+	if must(first.Path()) != "lan" {
+		panic("wrong path")
+	}
 	equal(must(first.Recv()), must(first.Peer()))
 	check(first.Close())
 	loop := must(device.FollowAt("interop", address))

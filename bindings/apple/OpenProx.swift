@@ -84,7 +84,7 @@ public final class Nearby: Sendable {
         if mode == .peerToPeer || mode == .automatic {
             let hint = try device.bytes("hint", Data(input.utf8))
             do {
-                selected = try await WiFiPath.find(hint, link: device.create("link"),
+                selected = try await WiFiPath.find(hint, link: device.create("link", "", mode.rawValue),
                                                    timeout: mode == .automatic ? 4 : 20)
             } catch {
                 try Task.checkCancellation()
@@ -100,7 +100,26 @@ public final class Nearby: Sendable {
                 throw error
             }
         }
-        return try await background { [device] in try Session(device.create(op, input, mode.rawValue)) }
+        let connection = try await background { [device] in try device.create(op, input, mode.rawValue) }
+        guard mode == .automatic else { return Session(connection) }
+        let hint = try device.bytes("hint", Data(input.utf8))
+        return Session(connection, upgrades: Task { [device] in
+            while !Task.isCancelled {
+                do {
+                    guard try connection.bytes("live").first == 1 else { break }
+                    let candidate = try await WiFiPath.find(hint, link: device.create("link"), timeout: 5)
+                    defer { candidate.close() }
+                    try Task.checkCancellation()
+                    // The bridge holds a winning link until loss or replacement.
+                    _ = try await background {
+                        try connection.call("upgrade", Data(), String(candidate.link.id)).1
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                }
+                try? await Task.sleep(for: .seconds(15))
+            }
+        })
     }
 }
 
@@ -120,8 +139,14 @@ public final class Service: Sendable {
 public final class Session: Sendable {
     private let session: Handle
     private let path: WiFiPath?
-    init(_ session: Handle, _ path: WiFiPath? = nil) { self.session = session; self.path = path }
-    public func close() { session.close(); path?.close() }
+    private let upgrades: Task<Void, Never>?
+    init(_ session: Handle, _ path: WiFiPath? = nil, upgrades: Task<Void, Never>? = nil) {
+        self.session = session
+        self.path = path
+        self.upgrades = upgrades
+    }
+    public func activePath() throws -> String { try String(decoding: session.bytes("path"), as: UTF8.self) }
+    public func close() { upgrades?.cancel(); session.close(); path?.close() }
     deinit { close() }
     public func peer() throws -> Data { try session.bytes("peer") }
     public func send(_ data: Data) async throws {

@@ -113,7 +113,19 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
         _ => (object, option),
     };
     match (object, op) {
-        (Device(d), "link") => return register(Link(Box::new(d.open_link()?))),
+        (Device(d), "link") => {
+            let device = if option == "auto" {
+                d.with_transport(Transport::Auto)
+            } else {
+                d.clone()
+            };
+            let link = if data == b"ble" {
+                device.open_bluetooth_link()?
+            } else {
+                device.open_link()?
+            };
+            return register(Link(Box::new(link)));
+        }
         (Device(d), "hint") => {
             let input = text()?;
             let hint = if input.contains('.') {
@@ -129,7 +141,14 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
             return bytes(hint);
         }
         (Listener(s), "hint") => return bytes(s.discovery_id()),
-        (Listener(s), "link") => return register(Link(Box::new(s.open_link()?))),
+        (Listener(s), "link") => {
+            let link = if data == b"ble" {
+                s.open_bluetooth_link()?
+            } else {
+                s.open_link()?
+            };
+            return register(Link(Box::new(link)));
+        }
         (Listener(s), "bluetooth") => return bytes([s.has_bluetooth() as u8]),
         (Link(l), "pull") => return bytes(l.pull().await?),
         (Link(l), "poll") => return bytes(l.try_pull()?.unwrap_or_default()),
@@ -192,6 +211,24 @@ async fn dispatch(object: &Object, op: &str, data: &[u8], option: &str) -> Resul
         (Follow(s), "next") => {
             let session = s.lock().await.next().await.context("follow ended")??;
             return register(Connection(Box::new(session)));
+        }
+        (Connection(s), "live") => return bytes([u8::from(!s.is_closed())]),
+        (Connection(s), "path") => return bytes(s.path().as_str().as_bytes()),
+        (Connection(s), "upgrade") => {
+            let id = option.parse::<u32>()?;
+            let candidate = OBJECTS
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .context("closed link")?;
+            let Link(link) = &candidate.object else {
+                bail!("expected link")
+            };
+            tokio::select! {
+                _=candidate.stop.cancelled()=>bail!("closed link"),
+                result=s.hold_upgrade(link)=>result?,
+            }
         }
         (Connection(s), "peer") => return bytes(s.peer()),
         (Connection(s), "send") => s.send(data).await?,

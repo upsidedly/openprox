@@ -34,7 +34,7 @@ mod bluetooth {
     pub async fn start(_: service::Acceptor) -> Result<()> {
         Err(unsupported())
     }
-    pub async fn dial(_: &Nearby, _: &str, _: Option<&Invitation>, _: PeerId) -> Result<Session> {
+    pub async fn prepare(_: &Nearby, _: &str, _: PeerId) -> Result<Prepared> {
         Err(unsupported())
     }
 }
@@ -45,7 +45,7 @@ pub enum Transport {
     #[default]
     Lan,
     Bluetooth,
-    /// Advertise on available media. Try LAN discovery before Bluetooth.
+    /// Race discovery, then probe faster paths during a live session.
     Auto,
 }
 
@@ -56,6 +56,10 @@ mod identity;
 mod service;
 mod session;
 mod tls;
+mod upgrade;
+use std::sync::Arc;
+pub use upgrade::Path;
+use upgrade::{Route, Switch};
 
 use discovery::Discovery;
 use quinn::Endpoint;
@@ -125,6 +129,11 @@ pub enum Error {
     Datagram(#[from] quinn::SendDatagramError),
 }
 
+type Connected = (Endpoint, quinn::Connection, Option<Arc<Switch>>);
+struct Prepared {
+    path: Connected,
+    radio: Option<tokio_util::sync::DropGuard>,
+}
 const DEADLINE: Duration = Duration::from_secs(5);
 
 impl Nearby {
@@ -168,31 +177,55 @@ impl Nearby {
         addr: Option<SocketAddr>,
     ) -> Result<Session> {
         let host = self.expected_host(name, invite)?;
-        if addr.is_none() && self.transport == Transport::Bluetooth {
-            return bluetooth::dial(self, name, invite, host).await;
-        }
-        let (endpoint, conn) = match self.lan(name, host, addr).await {
-            Ok(pair) => pair,
-            Err(
-                Error::Unavailable
-                | Error::Discovery(_)
-                | Error::Connection(quinn::ConnectionError::TimedOut)
-                | Error::Io(_),
-            ) if addr.is_none() && self.transport == Transport::Auto => {
-                return bluetooth::dial(self, name, invite, host).await;
+        let prepared = if addr.is_some() || self.transport == Transport::Lan {
+            Prepared {
+                path: self.lan(name, host, addr).await?,
+                radio: None,
             }
-            Err(e) => return Err(e),
+        } else if self.transport == Transport::Bluetooth {
+            bluetooth::prepare(self, name, host).await?
+        } else {
+            self.automatic(name, host).await?
         };
-        self.admission(endpoint, conn, name, invite, host, DEADLINE)
-            .await
+        let deadline = if prepared.radio.is_some() {
+            direct::RADIO_TIMEOUT
+        } else {
+            DEADLINE
+        };
+        let mut session = self
+            .admission(prepared.path, name, invite, host, deadline)
+            .await?;
+        session.radio = prepared.radio;
+        if session.radio.is_some() && self.transport == Transport::Auto {
+            session.watch_lan(self.clone());
+        }
+        Ok(session)
     }
 
-    async fn lan(
-        &self,
-        name: &str,
-        host: PeerId,
-        addr: Option<SocketAddr>,
-    ) -> Result<(Endpoint, quinn::Connection)> {
+    // Give direct discovery a short head start. Only the winner of the
+    // authenticated handshake receives the invitation.
+    async fn automatic(&self, name: &str, host: PeerId) -> Result<Prepared> {
+        let mut ble = std::pin::pin!(bluetooth::prepare(self, name, host));
+        let mut lan = std::pin::pin!(async {
+            sleep(Duration::from_millis(150)).await;
+            self.lan(name, host, None)
+                .await
+                .map(|path| Prepared { path, radio: None })
+        });
+        tokio::select! {
+            biased;
+            result = &mut ble => match result {
+                Ok(r) => Ok(r),
+                Err(_) => lan.await,
+            },
+            result = &mut lan => match result {
+                Ok(r) => Ok(r),
+                Err(err) => ble.await.or(Err(err)),
+            },
+        }
+    }
+
+    async fn lan(&self, name: &str, host: PeerId, addr: Option<SocketAddr>) -> Result<Connected> {
         let targets = match addr {
             Some(SocketAddr::V4(a)) if a.port() != 0 && discovery::local(*a.ip()) => {
                 vec![SocketAddr::V4(a)]
@@ -202,7 +235,13 @@ impl Nearby {
                 .await
                 .map_err(|_| Error::Unavailable)??,
         };
-        let endpoint = Endpoint::client(([0, 0, 0, 0], 0).into())?;
+        let bind = ([0, 0, 0, 0], 0).into();
+        let (endpoint, switch) = if self.transport == Transport::Auto && addr.is_none() {
+            let (ep, s) = Switch::udp(bind, None)?;
+            (ep, Some(s))
+        } else {
+            (Endpoint::client(bind)?, None)
+        };
         let config = tls::client(self, host)?;
         // Race addresses only through TLS. Submit the single-use credential once.
         let mut attempts = JoinSet::new();
@@ -223,18 +262,18 @@ impl Nearby {
             }
         }
         drop(attempts);
-        Ok((endpoint, connection.ok_or(last)?))
+        Ok((endpoint, connection.ok_or(last)?, switch))
     }
 
     pub(crate) async fn admission(
         &self,
-        endpoint: Endpoint,
-        conn: quinn::Connection,
+        path: Connected,
         name: &str,
         invite: Option<&Invitation>,
         host: PeerId,
         deadline: Duration,
     ) -> Result<Session> {
+        let (endpoint, conn, switch) = path;
         let (tx, rx) = timeout(deadline, async {
             let (mut tx, mut rx) = conn.open_bi().await?;
             tx.write_all(&[name.len() as u8]).await?;
@@ -255,7 +294,11 @@ impl Nearby {
         if invite.is_some() {
             self.remember(name, &host)?;
         }
-        Ok(Session::new(endpoint, conn, host, tx, rx))
+        let mut session = Session::new(endpoint, conn, host, tx, rx);
+        if let Some(socket) = switch {
+            session.route = Some(Route::new(&session.connection, host, name, socket, true)?);
+        }
+        Ok(session)
     }
 
     /// Re-discover and reconnect after each disconnect. No messages are replayed.

@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
     {
         auto first = device.pair(invitation, argv[2]);
         first.send(device.id());
+        check(first.path() == "lan");
         check(first.recv() == first.peer());
     }
     auto loop = device.follow("interop", argv[2]);

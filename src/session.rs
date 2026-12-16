@@ -19,6 +19,8 @@ fn codec() -> LengthDelimitedCodec {
 
 /// An authorized connection. Send and receive may run concurrently.
 pub struct Session {
+    pub(crate) route: Option<std::sync::Arc<crate::upgrade::Route>>,
+    pub(crate) discovery: Option<tokio_util::sync::DropGuard>,
     pub(crate) radio: Option<tokio_util::sync::DropGuard>,
     _endpoint: Endpoint,
     pub(crate) connection: Connection,
@@ -38,7 +40,9 @@ impl Session {
         let _ = tx.set_priority(10);
         Self {
             _endpoint: endpoint,
+            discovery: None,
             radio: None,
+            route: None,
             connection,
             remote,
             tx: Mutex::new(FramedWrite::new(tx, codec())),
@@ -99,11 +103,18 @@ impl Session {
         Ok(data)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
     pub async fn closed(&self) {
         self.connection.closed().await;
     }
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"done");
+        if let Some(route) = &self.route {
+            route.close();
+        }
         if let Some(guard) = &self.radio {
             guard.token().cancel();
         }

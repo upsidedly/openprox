@@ -14,7 +14,7 @@ public final class MobileGuest {
         DataOutputStream out = new DataOutputStream(System.out);
         String invitation = in.readUTF();
         try (OpenProx device = new OpenProx(new File(args[0]));
-             OpenProx.Handle link = device.device.create("link")) {
+             OpenProx.Handle link = device.device.create("link", "ble", "")) {
             out.write(device.device.bytes("hint", invitation.getBytes(UTF_8)));
             out.flush();
             Thread radio = new Thread(() -> {
@@ -34,6 +34,7 @@ public final class MobileGuest {
             radio.setDaemon(true);
             radio.start();
             try (OpenProx.Session session = new OpenProx.Session(link.create("pair", invitation, ""), null)) {
+                if (!session.activePath().equals("ble")) throw new AssertionError("path");
                 session.send(device.id());
                 if (!Arrays.equals(session.peer(), session.recv())) throw new AssertionError("identity");
                 session.sendDatagram(new byte[]{0, -1, 1});

@@ -31,6 +31,8 @@ The default is LAN discovery. To include Bluetooth, add `--features bluetooth` t
 
 Import `Transport` alongside `Nearby` in Python and TypeScript. The same second argument applies to `pair` and `follow` (Go uses `PairAt` and `FollowAt`). A Bluetooth-only service has no IPv4 address. Querying its address returns an error.
 
+Automatic sessions can switch paths without returning a new session object. Inspect the active path using `session.path()` in Rust, Python and C++, `await session.path()` in TypeScript, `session.Path()` in Go, or `session.activePath()` in Swift and Java. These calls distinguish Bluetooth, LAN and platform peer Wi-Fi. See [automatic selection](../docs/routerless.md#automatic-selection) for the comparison policy and fallback behavior.
+
 ## Python
 
 Use Python 3.10 or later. Set `PYTHONPATH="$PWD/bindings/python"` when running from the checkout. For a separate installation, install the local package from `bindings/python` and set `OPENPROX_LIB` to the absolute path of the compiled `libopenprox_native.dylib` or `libopenprox_native.so`.

@@ -115,6 +115,9 @@ class Connections(_Resource):
 
 
 class Session(_Resource):
+    def path(self) -> str:
+        return _call(self._handle, "path")[1].decode()
+
     def peer(self) -> bytes:
         return _call(self._handle, "peer")[1]
 

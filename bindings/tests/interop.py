@@ -20,6 +20,7 @@ BULK = DATA * 32769
 
 def exchange(host, listener):
     with listener.accept() as first:
+        assert first.path() == "lan"
         peer = first.peer()
         assert first.recv() == peer
         first.send(host.id())

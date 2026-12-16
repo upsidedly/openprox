@@ -21,6 +21,7 @@ type Gate = Arc<Mutex<Option<(Instant, Zeroizing<[u8; 16]>)>>>;
 pub(crate) struct Acceptor {
     pub(crate) name: String,
     pub(crate) device: Nearby,
+    directory: crate::upgrade::Directory,
     gate: Gate,
     sender: mpsc::Sender<Result<Session>>,
     pub(crate) stop: tokio_util::sync::CancellationToken,
@@ -60,6 +61,7 @@ impl Nearby {
                 name: name.into(),
                 device: self.clone(),
                 gate: Gate::default(),
+                directory: Default::default(),
                 sender,
                 stop: Default::default(),
             },
@@ -106,10 +108,18 @@ impl Nearby {
         if !ip.is_unspecified() && !crate::discovery::local(ip) {
             return Err(Error::InvalidAddress);
         }
-        let endpoint = Endpoint::server(tls::server(self)?, (ip, port).into())?;
-        service.worker = Some(tokio::spawn(
-            service.acceptor.clone().serve(endpoint.clone(), DEADLINE),
-        ));
+        let addr = (ip, port).into();
+        let (endpoint, switch) = if self.transport == crate::Transport::Auto {
+            let (ep, s) = crate::Switch::udp(addr, Some(tls::server(self)?))?;
+            (ep, Some(s))
+        } else {
+            (Endpoint::server(tls::server(self)?, addr)?, None)
+        };
+        service.worker = Some(tokio::spawn(service.acceptor.clone().serve(
+            endpoint.clone(),
+            DEADLINE,
+            switch,
+        )));
         service.endpoint = Some(endpoint);
         Ok(service)
     }
@@ -122,6 +132,15 @@ impl Service {
     pub fn discovery_id(&self) -> [u8; 16] {
         crate::discovery_id(&self.acceptor.name, &self.acceptor.device.id())
     }
+    /// Attach one independently addressed BLE central.
+    pub fn open_bluetooth_link(&self) -> Result<crate::DirectLink> {
+        crate::DirectLink::with_kind(
+            self.acceptor.device.clone(),
+            Some(self.acceptor.clone()),
+            crate::Path::Bluetooth,
+        )
+    }
+
     /// Attach one independently addressed radio peer.
     pub fn open_link(&self) -> Result<crate::DirectLink> {
         self.acceptor.link()
@@ -154,14 +173,13 @@ impl Service {
 }
 
 impl Acceptor {
-    pub(crate) async fn serve(self, endpoint: Endpoint, deadline: Duration) {
-        let Self {
-            device,
-            name,
-            gate,
-            sender,
-            stop,
-        } = self;
+    pub(crate) async fn serve(
+        self,
+        endpoint: Endpoint,
+        deadline: Duration,
+        switch: Option<Arc<crate::Switch>>,
+    ) {
+        let stop = self.stop.clone();
         let mut jobs = JoinSet::new();
         loop {
             tokio::select! {
@@ -173,11 +191,12 @@ impl Acceptor {
                         request.refuse();
                         continue;
                     }
-                    let (device,name,endpoint,gate,sender) = (device.clone(), name.clone(), endpoint.clone(), gate.clone(), sender.clone());
+                    let (acceptor, endpoint, switch)=(self.clone(),endpoint.clone(),switch.clone());
                     jobs.spawn(async move {
                         let Ok(Ok(conn)) = timeout(deadline, request).await else { return };
-                        match timeout(deadline, admit(device, &name, gate, endpoint, conn)).await {
-                            Ok(Ok(session)) => { let _ = sender.send(Ok(session)).await; }
+                        let sender=acceptor.sender.clone();
+                        match timeout(deadline, admit(acceptor,endpoint,conn,switch)).await {
+                            Ok(Ok(Some(session))) => { let _ = sender.send(Ok(session)).await; }
                             Ok(Err(e @ (Error::Io(_) | Error::Identity))) => { let _ = sender.send(Err(e)).await; }
                             _ => {}
                         }
@@ -201,12 +220,19 @@ fn consume(gate: &Gate, supplied: &[u8; 16]) -> bool {
 }
 
 async fn admit(
-    device: Nearby,
-    name: &str,
-    gate: Gate,
+    acceptor: Acceptor,
     endpoint: Endpoint,
     conn: Connection,
-) -> Result<Session> {
+    switch: Option<Arc<crate::Switch>>,
+) -> Result<Option<Session>> {
+    let Acceptor {
+        device,
+        name,
+        gate,
+        directory,
+        ..
+    } = acceptor;
+    let name = name.as_str();
     let peer = tls::peer(&conn)?;
     let (mut tx, mut rx) = conn.accept_bi().await?;
     let mut len = [0];
@@ -214,6 +240,11 @@ async fn admit(
     let mut hello = [0; 256];
     let size = len[0] as usize;
     rx.read_exact(&mut hello[..=size]).await?;
+    if hello[size] == 2 && &hello[..size] == name.as_bytes() && device.authorized(name, &peer)? {
+        let kind = switch.as_ref().map(|s| s.kind).unwrap_or(crate::Path::Lan);
+        crate::upgrade::accept(&directory, peer, kind, endpoint, conn, tx, rx).await?;
+        return Ok(None);
+    }
     let mut secret = Zeroizing::new([0; 16]);
     if hello[size] == 1 {
         rx.read_exact(&mut *secret).await?;
@@ -232,8 +263,17 @@ async fn admit(
         let _ = tx.stopped().await;
         return Err(Error::Denied);
     }
+    let route = if let Some(socket) = switch {
+        let route = crate::Route::new(&conn, peer, name, socket, false)?;
+        directory.register(&route);
+        Some(route)
+    } else {
+        None
+    };
     tx.write_all(&[0]).await?;
-    Ok(Session::new(endpoint, conn, peer, tx, rx))
+    let mut session = Session::new(endpoint, conn, peer, tx, rx);
+    session.route = route;
+    Ok(Some(session))
 }
 
 #[cfg(test)]

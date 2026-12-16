@@ -17,6 +17,7 @@ async function run() {
   await assert.rejects(pending, /closed handle/);
   const first = await device.pair(invitation, address);
   await first.send(await device.id());
+  assert.equal(await first.path(), "lan");
   assert.deepEqual(await first.recv(), await first.peer());
   first.close();
   const loop = await device.follow("interop", address);

@@ -123,6 +123,7 @@ func (s *Service) Address() (string, error)    { b, err := s.get("address"); ret
 func (s *Service) Accept() (*Session, error)   { return s.session("accept", "", "") }
 func (c *Connections) Next() (*Session, error) { return c.session("next", "", "") }
 
+func (s *Session) Path() (string, error)          { b, err := s.get("path"); return string(b), err }
 func (s *Session) Peer() ([]byte, error)          { return s.get("peer") }
 func (s *Session) Send(data []byte) error         { return s.put("send", data) }
 func (s *Session) Recv() ([]byte, error)          { return s.get("recv") }

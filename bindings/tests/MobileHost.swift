@@ -6,7 +6,7 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: dir) }
         let device = try Handle(0).create("open", dir.appendingPathComponent("host").path)
         let host = try device.create("advertise", "mobile", "direct")
-        let link = try host.create("link")
+        let link = try host.create("link", "ble", "")
         let service = Service(host, nil)
         let invitation = try Data(service.invite().utf8)
         let input = Pipe(), output = Pipe()
@@ -33,6 +33,7 @@ import Foundation
             } catch { service.close() }
         }
         let peer = try await service.accept()
+        guard try peer.activePath() == "ble" else { throw OpenProxError("Wrong path") }
         let id = try await peer.recv()
         guard try id == peer.peer() else { throw OpenProxError("Peer mismatch") }
         try await peer.send(device.bytes("id"))

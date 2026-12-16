@@ -20,6 +20,9 @@ public final class OpenProx implements AutoCloseable {
         Handle create(String op, String input, String option) throws IOException {
             return new Handle(ByteBuffer.wrap(invoke(id, op, input.getBytes(UTF_8), option)).getInt());
         }
+        void upgrade(Handle candidate) throws IOException {
+            invoke(id, "upgrade", EMPTY, Integer.toUnsignedString(candidate.id));
+        }
         Handle create(String op) throws IOException { return create(op, "", ""); }
         byte[] bytes(String op, byte[] input) throws IOException {
             byte[] result = invoke(id, op, input, "");
@@ -62,6 +65,7 @@ public final class OpenProx implements AutoCloseable {
         private final Handle handle;
         private final Path path;
         Session(Handle handle, Path path) { this.handle = handle; this.path = path; }
+        public String activePath() throws IOException { return new String(handle.bytes("path"), UTF_8); }
         public byte[] peer() throws IOException { return handle.bytes("peer"); }
         public void send(byte[] data) throws IOException { handle.bytes("send", data); }
         public byte[] recv() throws IOException { return handle.bytes("recv"); }

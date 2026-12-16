@@ -6,7 +6,9 @@ A local interaction often depends on a remote service. For example, a phone and 
 
 OpenProx defines a common procedure for these tasks. One application offers a named service. The other uses a private invitation to connect for the first time. After pairing, it can reconnect by name, even if the devices use a different network or radio.
 
-Version 1 is experimental. The reference implementation uses an existing IPv4 local area network (LAN) by default. When the devices have no network in common, applications can select Bluetooth Low Energy, Apple peer-to-peer Wi-Fi or Android Wi-Fi Aware. Both devices must support the selected method.
+Version 1 is experimental. In automatic mode, OpenProx can start a session over Bluetooth Low Energy and move it to peer-to-peer Wi-Fi while a transfer is in progress. The client verifies the new path and measures its round-trip time before switching. The application keeps the same session and open streams.
+
+Both devices must support a common connection method. The available methods are Apple peer-to-peer Wi-Fi, Android Wi-Fi Aware, Bluetooth Low Energy and an existing IPv4 local area network (LAN). Applications opt into automatic mode because scanning and advertising may require operating system permissions. Existing calls with no transport argument retain their LAN behavior.
 
 [Usage guide](docs/usage.md) · [Routerless connections](docs/routerless.md) · [Rust implementation](src/lib.rs) · [Language bindings](bindings/README.md) · [MIT license](LICENSE)
 
@@ -142,7 +144,9 @@ The client opens QUIC stream 0, the first stream on which both peers can write. 
 | Mode | 1 byte | `0` requests access using an existing authorization. `1` presents an invitation. |
 | Token | 16 bytes in mode `1`, absent in mode `0` | The decoded token from the invitation |
 
-The host rejects requests for a different service or an unknown mode. For a valid request, it applies the following rules in order.
+The optional [path upgrade extension](docs/routerless.md) reserves mode `2` for attaching a second connection to an existing session. Its request carries a 32-byte value derived from that session in place of an invitation. Implementations without this extension reject mode `2`. The original session remains usable.
+
+The host rejects requests for a different service or an unknown mode. For modes `0` and `1`, it applies the following rules in order.
 
 1. If the client presents a current token, the host consumes it and records the authenticated client key as authorized for this service. The host consumes the token even if the client already has access.
 2. Otherwise, the host grants access only if the authenticated client key is already authorized for the service. This allows a client to retry if the host consumed the token but the connection failed before the reply arrived.
@@ -181,6 +185,8 @@ The first host reply is part of OpenProx. The second is an acknowledgment define
 **Network boundaries.** A local address cannot establish physical proximity. A virtual private network or a bridge can connect devices in different locations. Conversely, a Wi-Fi access point can block communication between devices in the same room. Supplying an explicit address helps when multicast is unavailable, but the network must still permit direct UDP traffic.
 
 **Revocation.** The host can revoke a client’s permission for one service. The client can independently forget the saved host key. Both operations affect future connections. Applications must close active sessions separately. If a private key is compromised, peers that trusted it must remove the corresponding authorization or saved key.
+
+**Changing paths.** A successful path upgrade preserves the original QUIC connection. Its packet numbers, stream offsets and encryption state continue across the switch. If the additional path fails, the peers resume sending on the original path when it is still available. Reliable traffic can pause during detection and retransmission. Datagrams in flight can be lost.
 
 **Interrupted sessions.** A new session does not replay previous messages. If a connection fails after a command arrives but before the acknowledgment returns, the sender cannot tell whether the receiver acted on it. For commands that must take effect only once, include a unique request identifier and have the receiver recognize duplicates before applying the command again.
 

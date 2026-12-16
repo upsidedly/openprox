@@ -76,6 +76,7 @@ public:
 class Session final : public detail::Resource {
 public:
     using Resource::Resource;
+    std::string path() const { return call("path").data; }
     std::string peer() const { return call("peer").data; }
     void send(std::string_view data) const { call("send", data); }
     std::string recv() const { return call("recv").data; }

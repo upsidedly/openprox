@@ -94,8 +94,13 @@ async fn main() -> Result<()> {
             let mut sessions = std::pin::pin!(device.follow(name));
             while let Some(result) = sessions.next().await {
                 let session = result?;
-                eprintln!("Connected");
+                let mut previous = None;
                 loop {
+                    let current = session.path();
+                    if previous != Some(current) {
+                        eprintln!("Connected over {}", current.as_str());
+                        previous = Some(current);
+                    }
                     if let Err(e) = ping(&session).await {
                         eprintln!("Reconnecting ({e})");
                         session.close();

@@ -24,7 +24,7 @@ public final class Nearby {
         boolean lan = false;
         if (mode == Transport.AUTO) {
             try {
-                host = device.device.create("advertise", name, "");
+                host = device.device.create("advertise", name, "auto");
                 lan = true;
             } catch (IOException e) { host = device.device.create("advertise", name, "direct"); }
         } else host = device.device.create("advertise", name, "direct");
@@ -62,7 +62,8 @@ public final class Nearby {
             ? new Transport[] {Transport.WIFI_AWARE, Transport.BLUETOOTH} : new Transport[] {mode};
         IOException last = null;
         for (Transport method : options) {
-            Handle link = device.device.create("link");
+            Handle link = device.device.create("link", method == Transport.BLUETOOTH ? "ble" : "",
+                mode == Transport.AUTO ? "auto" : "");
             Radio radio;
             try { radio = start(method, null, link, hint, mode == Transport.AUTO); }
             catch (IOException e) {
@@ -72,11 +73,42 @@ public final class Nearby {
                 continue;
             }
             // Never retry a submitted admission request on another bearer.
-            try { return new Session(link.create(op, input, ""), radio); }
+            try {
+                Handle session = link.create(op, input, "");
+                if (mode == Transport.AUTO && method == Transport.BLUETOOTH)
+                    return adaptive(session, radio, hint);
+                return new Session(session, radio);
+            }
             catch (IOException | RuntimeException e) { radio.close(); throw e; }
         }
-        if (mode == Transport.AUTO) return new Session(device.device.create(op, input, ""), null);
+        if (mode == Transport.AUTO) return adaptive(device.device.create(op, input, "auto"), null, hint);
         throw new IOException("No radio path to service", last);
+    }
+
+    private Session adaptive(Handle session, Radio original, byte[] hint) {
+        Thread worker = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try { if (session.bytes("live")[0] != 1) break; }
+                catch (IOException closed) { break; }
+                try (Handle candidate = device.device.create("link")) {
+                    Radio radio = start(Transport.WIFI_AWARE, null, candidate, hint, true);
+                    try {
+                        // Blocks for the life of a selected path. Closing the
+                        // session cancels both a probe and an active upgrade.
+                        session.upgrade(candidate);
+                    } finally { radio.close(); }
+                } catch (IOException ignored) {
+                    // An unsuccessful probe leaves the active path intact.
+                }
+                try { Thread.sleep(15000); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+        }, "OpenProx Wi-Fi Aware discovery");
+        worker.start();
+        return new Session(session, () -> {
+            worker.interrupt();
+            if (original != null) original.close();
+        });
     }
 
     private Radio start(Transport mode, Handle host, Handle link, byte[] hint, boolean automatic) throws IOException {

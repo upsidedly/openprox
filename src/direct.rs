@@ -24,7 +24,7 @@ const QUEUE: usize = 32;
 
 // Quinn requires a socket address even on non-IP transports. These identifiers are
 // internal to a single endpoint. No socket is bound, and no packet is routed to them.
-fn address(port: u16) -> SocketAddr {
+pub(crate) fn address(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
 
@@ -105,13 +105,19 @@ pub struct DirectLink {
     frames: Mutex<Frames>,
     device: Nearby,
     endpoint: Endpoint,
+    switch: Arc<crate::Switch>,
     incoming: mpsc::Sender<Bytes>,
     outgoing: AsyncMutex<mpsc::Receiver<Bytes>>,
     stop: CancellationToken,
-    host: bool,
+    pub(crate) host: bool,
 }
 
 impl Nearby {
+    /// Prepare a platform-managed BLE link, with optional LAN upgrade discovery.
+    pub fn open_bluetooth_link(&self) -> Result<DirectLink> {
+        DirectLink::with_kind(self.clone(), None, crate::Path::Bluetooth)
+    }
+
     /// Prepare a client for a platform-managed link, without creating any IP sockets.
     pub fn open_link(&self) -> Result<DirectLink> {
         DirectLink::open(self.clone(), None)
@@ -119,7 +125,19 @@ impl Nearby {
 }
 
 impl DirectLink {
+    pub(crate) fn kind(&self) -> crate::Path {
+        self.switch.kind
+    }
+
     pub(crate) fn open(device: Nearby, server: Option<Acceptor>) -> Result<Self> {
+        Self::with_kind(device, server, crate::Path::PeerWifi)
+    }
+
+    pub(crate) fn with_kind(
+        device: Nearby,
+        server: Option<Acceptor>,
+        kind: crate::Path,
+    ) -> Result<Self> {
         let host = server.is_some();
         let (incoming, rx) = mpsc::channel(QUEUE);
         let (tx, outgoing) = mpsc::channel(QUEUE);
@@ -137,10 +155,11 @@ impl DirectLink {
         } else {
             None
         };
+        let switch = crate::Switch::new(Arc::new(socket), kind);
         let endpoint = Endpoint::new_with_abstract_socket(
             config,
             tls,
-            Arc::new(socket),
+            switch.clone(),
             Arc::new(TokioRuntime),
         )?;
         let stop = server
@@ -149,16 +168,21 @@ impl DirectLink {
             .unwrap_or_default();
         if let Some(acceptor) = server {
             let ep = endpoint.clone();
+            let routes = switch.clone();
+            let service_closed = acceptor.stop.clone();
             let closed = stop.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _=closed.cancelled()=>{},
-                    _=acceptor.serve(ep.clone(),RADIO_TIMEOUT)=>{},
+                    _=acceptor.serve(ep.clone(),RADIO_TIMEOUT,Some(routes.clone()))=>{},
                 }
-                ep.close(0u32.into(), b"link closed");
+                if service_closed.is_cancelled() || !routes.upgraded() {
+                    ep.close(0u32.into(), b"link closed");
+                }
             });
         }
         Ok(Self {
+            switch,
             frames: Mutex::default(),
             device,
             endpoint,
@@ -220,32 +244,35 @@ impl DirectLink {
             return Err(Error::WrongRole);
         }
         let host = self.device.expected_host(name, invite)?;
-        let config = tls::direct_client(&self.device, host)?;
         let dial = async {
-            let conn = self
-                .endpoint
-                .connect_with(config, address(1), "openprox.local")?
-                .await?;
+            let connected = self.handshake(host).await?;
             self.device
-                .admission(
-                    self.endpoint.clone(),
-                    conn,
-                    name,
-                    invite,
-                    host,
-                    RADIO_TIMEOUT,
-                )
+                .admission(connected, name, invite, host, RADIO_TIMEOUT)
                 .await
         };
         tokio::select! {
             biased;
             _=self.stop.cancelled()=>Err(Error::Closed),
-            r=tokio::time::timeout(RADIO_TIMEOUT,dial)=>r.map_err(|_|Error::Timeout)?,
+            r=tokio::time::timeout(RADIO_TIMEOUT,dial)=>{
+                let mut session=r.map_err(|_|Error::Timeout)??;
+                if self.device.transport==crate::Transport::Auto{session.watch_lan(self.device.clone())}
+                Ok(session)
+            },
         }
+    }
+    pub(crate) async fn handshake(&self, host: crate::PeerId) -> Result<crate::Connected> {
+        let config = tls::direct_client(&self.device, host)?;
+        let conn = self
+            .endpoint
+            .connect_with(config, address(1), "openprox.local")?
+            .await?;
+        Ok((self.endpoint.clone(), conn, Some(self.switch.clone())))
     }
     pub fn close(&self) {
         self.stop.cancel();
-        self.endpoint.close(0u32.into(), b"link closed");
+        if !self.switch.upgraded() {
+            self.endpoint.close(0u32.into(), b"link closed");
+        }
     }
 }
 impl Drop for DirectLink {

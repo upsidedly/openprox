@@ -65,6 +65,7 @@ export class Connections extends Resource {
 }
 
 export class Session extends Resource {
+  async path(): Promise<string> { return (await this.call("path")).data.toString(); }
   async peer(): Promise<Buffer> { return (await this.call("peer")).data; }
   async send(data: Payload): Promise<void> { await this.call("send", data); }
   async recv(): Promise<Buffer> { return (await this.call("recv")).data; }

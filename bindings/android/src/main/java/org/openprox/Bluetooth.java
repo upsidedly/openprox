@@ -105,7 +105,7 @@ final class Bluetooth extends Nearby.Radio {
                         int limit = data[0] & 255;
                         if (data.length == 1 && limit >= 20 && limit <= 180 && (c != null || peers.size() < 8)) {
                             if (c != null) c.packets.close();
-                            peers.put(peer, new Client(host.create("link"), data[0]));
+                            peers.put(peer, new Client(host.create("link", "ble", ""), data[0]));
                             status = GATT_SUCCESS;
                         } else if (c != null && data.length > 1 && data.length <= (c.size[0] & 255)) {
                             c.packets.bytes("ingest", data);

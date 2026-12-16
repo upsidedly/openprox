@@ -1,7 +1,5 @@
 //! BLE GATT bearer. All cryptography and admission remain inside DirectLink.
-use crate::{
-    DirectLink, Error, Invitation, Nearby, PeerId, Result, Session, discovery_id, service::Acceptor,
-};
+use crate::{DirectLink, Error, Nearby, PeerId, Result, discovery_id, service::Acceptor};
 use ble_peripheral_rust::{
     Peripheral, PeripheralImpl,
     gatt::{
@@ -94,7 +92,11 @@ impl Host {
             self.clients.insert(
                 id,
                 Client {
-                    link: self.acceptor.link()?,
+                    link: DirectLink::with_kind(
+                        self.acceptor.device.clone(),
+                        Some(self.acceptor.clone()),
+                        crate::Path::Bluetooth,
+                    )?,
                     limit,
                     last: Instant::now(),
                 },
@@ -302,16 +304,15 @@ async fn pump(link: &DirectLink, data: &bluest::Characteristic) -> Result<()> {
     }
 }
 
-pub(crate) async fn dial(
-    device: &Nearby,
-    name: &str,
-    invite: Option<&Invitation>,
-    host: PeerId,
-) -> Result<Session> {
+pub(crate) async fn prepare(device: &Nearby, name: &str, host: PeerId) -> Result<crate::Prepared> {
     let (peer, data) = timeout(DISCOVER, find(discovery_id(name, &host)))
         .await
         .map_err(|_| Error::Unavailable)??;
-    let link = Arc::new(device.open_link()?);
+    let link = Arc::new(DirectLink::with_kind(
+        device.clone(),
+        None,
+        crate::Path::Bluetooth,
+    )?);
     let io = link.clone();
     let stop = CancellationToken::new();
     let guard = stop.clone().drop_guard();
@@ -326,19 +327,15 @@ pub(crate) async fn dial(
         io.close();
         drop(peer);
     });
-    let dial = async {
-        match invite {
-            Some(i) => link.pair(i).await,
-            None => link.connect(name).await,
-        }
-    };
-    let mut session = tokio::select! {
+    let path = tokio::select! {
         biased;
         err=failure=>return Err(err.unwrap_or(Error::Closed)),
-        s=dial=>s?,
+        result=timeout(crate::direct::RADIO_TIMEOUT,link.handshake(host))=>result.map_err(|_|Error::Timeout)??,
     };
-    session.radio = Some(guard);
-    Ok(session)
+    Ok(crate::Prepared {
+        path,
+        radio: Some(guard),
+    })
 }
 
 #[cfg(test)]
