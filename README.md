@@ -1,117 +1,221 @@
 # OpenProx
 
-The Open Proximity Communication Protocol (OpenProx) defines how applications discover and authenticate peers on a local network and exchange data over a direct connection. Its design separates a service’s identity from its network address. A client can reconnect to a previously authorized host after an address change, even when several hosts advertise the same service name.
+The Open Proximity Communication Protocol (OpenProx) is an application-layer protocol for direct, encrypted communication between devices on a local network. It gives developers a common way to find a nearby application, authorize a connection and exchange data in real time.
 
-During pairing, the client associates a service name with the host’s public key. On subsequent connections, the client uses multicast DNS to locate candidate addresses and verifies the host’s key during the TLS handshake. The host checks the client’s key against its authorization records for that service. Both peers can complete this exchange without contacting a central directory or relay.
+Even when two devices share a Wi-Fi network, their applications still need to locate each other and decide which connections to accept. One way to solve both problems is to have each application connect to a known server that authenticates the devices and forwards their traffic. If that server is remote, an internet outage can interrupt communication between devices in the same room.
 
-This document specifies version 1 of the experimental IPv4 LAN profile. The profile uses QUIC to carry ordered messages, independent byte streams and unreliable datagrams. It requires direct UDP connectivity. In this context, proximity refers to network reachability and provides no evidence of physical distance.
+OpenProx standardizes how applications perform these tasks locally. One application offers a named service. The other uses a private invitation to connect for the first time. After this initial pairing, it can reconnect by name. Neither step requires an internet connection, a central directory or a relay.
 
-The [Rust reference implementation](src/lib.rs) and its [TypeScript, Python, Go and C++ bindings](bindings/README.md) are available under the [MIT license](LICENSE). The [usage guide](docs/usage.md) covers setup, pairing and data transfer.
+Version 1 of OpenProx targets IPv4 local area networks (LANs) that permit direct communication over the User Datagram Protocol (UDP). This document describes the experimental specification and its reference implementation.
 
-## Design
+[Usage guide](docs/usage.md) · [Rust implementation](src/lib.rs) · [TypeScript, Python, Go and C++ APIs](bindings/README.md) · [MIT license](LICENSE)
 
-### Service identity and discovery
+## How a session works
 
-Service names are local to each client. Two clients can use the same name for different hosts. A single host can authorize multiple clients for one service and revoke each authorization independently. This arrangement requires no global name registry.
+The **host** offers a service and the **client** initiates a connection to it. A **session** is the authorized connection over which both applications can send and receive data.
 
-Discovery records supply candidate addresses. A forged record can disrupt discovery or direct a connection attempt to another host. The client rejects that host unless it proves possession of the private key corresponding to the [original invitation](#1-identity-and-invitation).
+Consider a presentation application that offers a service called `classroom`. A controller needs to find the presentation application and obtain permission to send commands. Each device has a pair of cryptographic keys. It shares its public key as an identifier and uses its private key to prove that the identifier belongs to it.
 
-### Transport and delivery semantics
+1. **Pairing begins with an invitation.** The presentation application creates a single-use invitation. The user transfers it privately to the controller, for example by scanning a QR code. The invitation contains the service name, the host’s public key and a one-time secret called a token.
+2. **Discovery locates the host.** The controller queries the local network for OpenProx services. It uses information from the invitation to select a matching announcement and obtain an IP address and port.
+3. **Authentication verifies each device.** The applications establish an encrypted connection. Each proves that it holds the private key corresponding to its public key. The controller checks that the host’s public key matches the invitation before sending the token.
+4. **Authorization grants access to the service.** The host checks the token and records the controller’s public key. Once the host confirms access, the controller saves the host’s key. The session is ready for application data.
 
-[QUIC](https://www.rfc-editor.org/rfc/rfc9000.html) orders bytes within each stream. When a packet carrying part of a file is lost, the receiver can still process a complete control message on a separate stream. Applications can use [QUIC DATAGRAM](https://www.rfc-editor.org/rfc/rfc9221.html) for time-sensitive updates whose value diminishes on retransmission. All streams and datagrams share congestion control and network capacity.
+On subsequent connections, the controller already knows the host’s public key, and the host has a record of the controller’s permission. The controller can repeat discovery and authentication even if the host has changed addresses. The host checks its authorization record instead of asking for another invitation.
 
-| Data type | Delivery semantics | Limit |
+```rust
+// After pairing, the controller only needs the service name.
+let session = device.connect("classroom").await?;
+session.send(b"next slide").await?;
+```
+
+The applications define what `next slide` means. OpenProx delivers the bytes. An application that needs confirmation that the slide advanced must arrange for the receiver to acknowledge the action.
+
+## Choosing how to send data
+
+OpenProx uses [QUIC](https://www.rfc-editor.org/rfc/rfc9000.html), an encrypted transport protocol that runs over UDP. QUIC can carry several independent byte streams over one connection. It also supports [datagrams](https://www.rfc-editor.org/rfc/rfc9221.html), individual updates that the transport sends without retransmitting lost data. Applications can use all three delivery methods below in the same session.
+
+| Data | What the receiver gets | Example |
 | --- | --- | --- |
-| Message | Reliable and ordered within each direction | 1 MiB per message |
-| Byte stream | Reliable and ordered within one unidirectional stream | Flow controlled |
-| Datagram | Delivery and ordering are best effort | 1,100 bytes or the negotiated path limit, whichever is smaller |
+| Message | A complete payload of up to 1 MiB. Messages arrive in order in each direction. | A command and its acknowledgment |
+| Byte stream | An ordered sequence of bytes that the receiver can read as they arrive. Each stream runs in one direction. | A presentation file |
+| Datagram | One independent update. Updates may be lost or arrive out of order. | The current position of a pointer |
 
-The reference implementation uses [Quinn](https://docs.rs/quinn/latest/quinn/) for QUIC. It gives the message stream higher scheduling priority than bulk transfers and limits the outgoing datagram buffer to 16 KiB. These scheduling choices are independent of the wire format.
+If a packet containing part of a file is lost, the receiver can still process a complete command on another stream. For a moving pointer, the latest position may already have made an earlier update obsolete. Sending positions as datagrams avoids spending bandwidth on retries. All three forms of traffic share the available bandwidth.
 
 ## Wire specification
 
-The following rules define the v1 LAN profile. Integers are unsigned and big-endian. Fixed-length octet fields have no implicit padding. All base64 fields use the URL-safe alphabet without padding. A service name is 1–48 bytes of lowercase ASCII letters, digits or hyphens. Comparisons are exact. Give incompatible application protocols different names.
+The following sections define the information two implementations must exchange to establish a session. [Reference implementation settings](#reference-implementation-settings) such as timeouts and buffer sizes are listed separately.
 
-### 1. Identity and invitation
+### 1. Device identity and invitations
 
-Generate an Ed25519 keypair with a cryptographic random source. The device identifier is its raw 32-byte public key. The host creates a random 16-byte bearer token, valid for 120 seconds on its monotonic clock. The invitation is four ASCII fields separated by literal periods.
+Each device generates an Ed25519 key pair using a cryptographically secure random source. Its identifier is the raw 32-byte public key. The device retains the same key pair across restarts so that peers can recognize it.
+
+The host chooses a service name consisting of 1 to 48 lowercase ASCII letters, digits or hyphens. Names are compared byte for byte. A client associates each name with one host key. Two clients can therefore use `classroom` to refer to different hosts. A host can authorize several clients for the same service.
+
+To invite a client, the host generates a random 16-byte token and constructs a string with four fields separated by periods.
 
 ```text
 opx1.<service>.<base64url(host_public_key)>.<base64url(token)>
 ```
 
-A new invitation replaces the outstanding token for that listener. A successful redemption consumes it atomically. A listener restart invalidates unused invitations. Existing authorizations persist. A guest must reject an invitation conflicting with a saved host pin until the user explicitly forgets that pin.
+The first field identifies the invitation format. The second is the service name in plain text. The final two fields use URL-safe Base64 encoding without trailing `=` padding. The same encoding applies to the discovery identifier below.
 
-### 2. Rendezvous
+The following example uses the public key from [RFC 8032, test 1](https://www.rfc-editor.org/rfc/rfc8032#section-7.1) and the bytes `00` through `0f` as a test token. Use these values only to test an implementation.
 
-Browse [DNS-SD](https://www.rfc-editor.org/rfc/rfc6763) over [mDNS](https://www.rfc-editor.org/rfc/rfc6762) for `_openprox._udp.local.`. Resolve the SRV port and IPv4 A addresses. The instance label is opaque. Require these TXT entries.
+```text
+opx1.classroom.11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo.AAECAwQFBgcICQoLDA0ODw
+```
 
-| Key | Value |
-| --- | --- |
-| `v` | ASCII `1` |
-| `id` | base64url of the first 16 bytes of SHA-256 over the raw host public key followed by the service name bytes |
+The token expires after 120 seconds, measured by the host’s monotonic clock. Issuing a new invitation or restarting the service invalidates the previous token. The host must consume a valid token in a single atomic operation so that two clients cannot redeem it concurrently. Expiration does not revoke access already granted.
 
-Consider only records matching the invitation or saved binding. Never put the token in DNS. Explicit addresses may replace this step. The reference dials private or link-local IPv4 and permits loopback for explicit testing. It races up to eight addresses from a matching answer and sends the credential only on the winning authenticated connection. Discovery times out after five seconds.
+If a client has saved a different host key for the requested service, it must reject the invitation. Replacing that association requires the user to explicitly remove it first.
 
-### 3. Transport authentication
+### 2. Finding the host on the network
 
-Use QUIC v1 over UDP with [TLS 1.3 for QUIC](https://www.rfc-editor.org/rfc/rfc9001.html), ALPN `openprox/1` and SNI `openprox.local`. SNI is constant and requires no DNS lookup. Require mutual [raw public key authentication](https://www.rfc-editor.org/rfc/rfc7250) with Ed25519 signatures. The [SubjectPublicKeyInfo](https://www.rfc-editor.org/rfc/rfc8410) is precisely these 12 bytes followed by the 32-byte key.
+The invitation tells the client which host to trust. To send packets to that host, the client also needs its current IP address and UDP port. Discovery is the process of finding those two values.
+
+OpenProx uses two existing standards to obtain that information. [Multicast DNS (mDNS)](https://www.rfc-editor.org/rfc/rfc6762) lets the client send a query to devices on the local network, where the host can answer directly. [DNS-Based Service Discovery (DNS-SD)](https://www.rfc-editor.org/rfc/rfc6763) defines the records that describe each available service.
+
+#### Identifying the relevant announcement
+
+The client queries the local network for `_openprox._udp.local.`, the DNS service type shared by all OpenProx hosts. Several hosts may answer. How does the client recognize the announcement for `classroom`?
+
+Both peers independently calculate the same **discovery identifier** from the host’s public key and the service name. The host publishes this identifier in its announcement. The client calculates the value it expects from the invitation or its saved pairing record.
+
+1. Append the ASCII bytes of the service name to the raw 32-byte public key, with no separator.
+2. Compute the SHA-256 hash of those bytes and take the first 16 bytes of the result.
+3. Encode those 16 bytes using unpadded URL-safe Base64.
+
+For the example invitation, the result is `SZVYW4opGZfJqQ9f2gjqMA`. The host must include two entries in its DNS text record. The `v` entry gives the protocol version as the ASCII digit `1`. The `id` entry gives the discovery identifier. The invitation token must remain private and must never appear in a DNS record.
+
+#### From an announcement to an address
+
+The following table shows the four DNS records that describe one running instance of `classroom`. A discovery library may return them together. The rows describe how the client interprets the records, independent of the order in which they arrive.
+
+| DNS record | Question it answers | Example result |
+| --- | --- | --- |
+| Pointer (`PTR`) | Which instances advertise `_openprox._udp.local.`? | One instance is `opx-47381-SZVYW4op._openprox._udp.local.` |
+| Text (`TXT`) | Does this instance advertise the expected protocol version and discovery identifier? | `v=1` and `id=SZVYW4opGZfJqQ9f2gjqMA` |
+| Service (`SRV`) | Which computer and UDP port serve this instance? | Hostname `opx-47381.local.`, port `47381` |
+| IPv4 address (`A`) | What is the IPv4 address of that computer? | `192.168.1.24` |
+
+The client looks up the `TXT` and `SRV` records under the instance name returned by `PTR`. It must ignore instances whose `TXT` record lacks either required entry, whose version or identifier differs, or whose port is zero. The instance name is an arbitrary label. Even if it appears to contain a port or part of an identifier, the client must read those values from the corresponding records.
+
+The client then looks up the `A` records for the hostname in `SRV` and combines each address with the advertised port. In this example, the client can now attempt a connection to **`192.168.1.24:47381`**.
+
+Anyone on the network can copy a public announcement. A match tells the client where to attempt a connection. The next step verifies who answered. An application that already knows the address and port may skip discovery and proceed directly to the same verification step.
+
+### 3. Authenticating the connection
+
+The client opens a QUIC version 1 connection to the selected address. QUIC uses [Transport Layer Security (TLS) 1.3](https://www.rfc-editor.org/rfc/rfc9001.html) to secure the connection. During the opening exchange, called the handshake, the peers agree on the application protocol, establish encryption keys and prove possession of their respective private keys.
+
+| Handshake parameter | Required value | Purpose |
+| --- | --- | --- |
+| Application-Layer Protocol Negotiation (ALPN) | `openprox/1` | Confirms that both peers speak the same version of OpenProx |
+| Server Name Indication (SNI) | `openprox.local` | Supplies a fixed server name to TLS. The client has already located the host and performs no DNS lookup for this name. |
+| Authentication | [Raw public keys](https://www.rfc-editor.org/rfc/rfc7250) with Ed25519 signatures on both sides | Allows each peer to verify the other’s key directly, without a certificate authority |
+| Early application data (0-RTT) | Disabled | Prevents a peer from sending application data before the handshake completes |
+
+TLS carries each public key in the standard [SubjectPublicKeyInfo encoding](https://www.rfc-editor.org/rfc/rfc8410). For Ed25519, the encoded value consists of the following 12 bytes followed by the device’s 32-byte public key.
 
 ```text
 30 2a 30 05 06 03 2b 65 70 03 21 00
 ```
 
-Both peers must validate the TLS CertificateVerify signature. The guest must match the host key against its pin or invitation before sending a token. The host uses the verified client key for authorization. Disable early application data. The reference issues no resumption tickets. Negotiate QUIC DATAGRAM and permit at least one client bidirectional stream and one unidirectional stream in each direction.
+During the handshake, each peer signs a record of the exchange with its private key. The other peer must verify this signature in the TLS `CertificateVerify` message. The client must also check that the host key matches the key in the invitation or its saved record. A mismatch ends the connection before the client sends a token.
 
-### 4. Service admission
+At this point, the host knows which key the client controls. It still needs to determine whether that key has permission to use the requested service.
 
-The guest opens client bidirectional stream 0. No other bidirectional stream is used. The exchange takes place inside the authenticated transport.
+### 4. Authorizing access to a service
 
-```text
-guest → host   name_len:u8 | name:[u8; name_len] | mode:u8 | token if mode=1
-host  → guest  status:u8
-```
+The client opens QUIC stream 0, the first stream on which both peers can write. Both peers use this stream for the access request, the host’s decision and subsequent ordered messages. The client sends the following fields in sequence, without padding.
 
-Mode 0 requests access using remembered keys. Mode 1 appends the 16 raw token bytes. For a matching service, authorize a previously approved key or redeem a current token and persist the guest key for that service. Consume a valid token even when presented by an approved key. An approved key may retry after losing a pairing reply. An unknown key can never reuse a redeemed token. Reject unknown modes and mismatched names.
+| Field | Size | Meaning |
+| --- | --- | --- |
+| Name length | 1 byte | Number of bytes in the service name, from 1 to 48 |
+| Service name | As specified by the preceding byte | Exact ASCII name requested by the client |
+| Mode | 1 byte | `0` requests access using an existing authorization. `1` presents an invitation. |
+| Token | 16 bytes in mode `1`, absent in mode `0` | The decoded token from the invitation |
 
-Status 0 grants access. Only then may the guest persist the host pin and either peer expose application data. Status 1 denies access and ends the session. Treat any other status, premature EOF or failed handshake as failure. The reference bounds admission to five seconds and processes up to 32 pending handshakes concurrently.
+The host rejects requests for a different service or an unknown mode. For a valid request, it applies the following rules in order.
 
-### 5. Application data
+1. If the client presents a current token, the host consumes it and records the authenticated client key as authorized for this service. The host consumes the token even if the client already has access.
+2. Otherwise, the host grants access only if the authenticated client key is already authorized for the service. This allows a client to retry if the host consumed the token but the connection failed before the reply arrived.
 
-After status 0, reuse stream 0 in each direction for repeated `length:u32 | payload:[u8; length]` frames. Length counts payload bytes and may be zero. Reject lengths above 1,048,576 before allocating the frame. A malformed frame terminates that receive lane. Each unidirectional stream carries uninterpreted bytes from offset zero through FIN. Each QUIC datagram carries one opaque payload no larger than 1,100 bytes or the negotiated limit, whichever is smaller. Applications define types and sequencing.
+The host returns a single byte. A value of `0` grants access. A value of `1` denies access and ends the session. The client must treat any other value or an incomplete reply as a failure. The client saves the host key only after receiving a grant. Neither application may receive peer data before authorization succeeds.
 
-This wire example shows plaintext inside QUIC for an already paired guest, excluding TLS and QUIC headers.
+### 5. Exchanging application data
 
-```text
-guest hello    09 63 6c 61 73 73 72 6f 6f 6d 00
-host grant     00
-guest message  00 00 00 0a 6e 65 78 74 20 73 6c 69 64 65
-host message   00 00 00 02 6f 6b
-```
+During connection setup, both peers must enable QUIC datagrams and allow the other peer to open at least one unidirectional stream. Stream 0 remains the only two-way stream used by OpenProx.
 
-The command reads “next slide” and the reply reads “ok”. The terminal demo echoes the command instead.
+**Messages.** Each direction of stream 0 now carries a sequence of messages. The sender writes a four-byte unsigned length followed by that many payload bytes. The length is in big-endian order, with the most significant byte first, and excludes the length field itself. Zero is valid. The receiver must reject any length above 1,048,576 before allocating space for the payload. A malformed message ends message reception in that direction.
 
-## Trust and failure
+**Byte streams.** Either peer can open a separate one-way QUIC stream. Every byte belongs to the application. The sender marks the end of the stream with QUIC’s `FIN` flag. QUIC limits the amount of outstanding data so that a fast sender can wait for the receiver to catch up.
 
-- **First contact.** Anyone who sees an invitation can race the intended guest. Transfer it privately. Substitution on an untrusted channel can enroll the wrong host. This draft has no human comparison step.
-- **Discovery privacy.** The lookup hint omits the clear name and key. It is stable and linkable. Observers with the key can guess service names. Forged answers can disrupt availability. They cannot satisfy a different Ed25519 pin.
-- **Locality.** Private addressing is a routing filter. VPNs, routed private networks and bridges can extend reach. Reachability supplies no proof of physical presence. The listener binds all IPv4 interfaces by default. Use `listen` to select an interface.
-- **Storage.** The reference stores a PKCS#8 private key and binary peer records. New Unix directories use mode 0700 and files use 0600. Existing permissions are left alone. Choose a private directory on a filesystem with hard-link support. Device compromise requires revoking that key on other devices.
-- **Revocation.** The host calls `revoke(name, &guest_id)` to remove an authorization. The guest calls `forget(name)` to remove a pin. Close active sessions separately. Each guest directory pins one host per name. Each host can admit many guests.
-- **Recovery.** The reference requests a 10-second idle timeout and a three-second keepalive interval. Polling `follow` waits for closure and re-resolves the service. Transient failures retry with exponential delay from 100 ms to three seconds. Denial or a missing pin ends the stream. A new session starts with empty application state. A lost acknowledgment leaves delivery uncertain. Use request IDs and deduplication for effects that must happen once.
+**Datagrams.** Each QUIC datagram contains one application payload. Its size must fit both the 1,100-byte OpenProx limit and the current QUIC path limit. Applications that need to discard late updates can include a sequence number in the payload.
 
-This draft has no independent security audit or cross-implementation certification. Native mobile bindings, audio capture, Bluetooth and Wi-Fi Aware remain future work.
+#### Example exchange
 
-## Measurement
+A previously paired controller requests access to `classroom`, sends `next slide` and receives `ok`. The table shows the bytes on stream 0 before encryption. Each pair of hexadecimal digits represents one byte.
+
+| Direction | Bytes | Interpretation |
+| --- | --- | --- |
+| Client → host | `09 63 6c 61 73 73 72 6f 6f 6d 00` | `09` specifies nine bytes for `classroom`. The final `00` selects mode 0, so no token follows. |
+| Host → client | `00` | The host grants access. |
+| Client → host | `00 00 00 0a 6e 65 78 74 20 73 6c 69 64 65` | The four-byte length is 10, followed by the ten bytes of `next slide`. |
+| Host → client | `00 00 00 02 6f 6b` | The four-byte length is 2, followed by `ok`. |
+
+The first host reply is part of OpenProx. The second is an acknowledgment defined by the presentation application.
+
+## Security and recovery
+
+**First contact.** The invitation establishes the client’s initial trust in the host. Anyone who obtains the token can attempt to redeem it first. Anyone who can replace the entire invitation can direct a new client to a different host. Transfer the invitation over a private channel whose source the user can verify. Version 1 has no separate step for comparing keys by hand.
+
+**Discovery privacy.** The announcement omits the full host key and service name. Its identifier is stable, so a local observer can recognize repeated announcements from the same service. An observer who knows the public key can also calculate identifiers for likely service names and compare them with the announcement.
+
+**Network boundaries.** A local address cannot establish physical proximity. A virtual private network or a bridge can connect devices in different locations. Conversely, a Wi-Fi access point can block communication between devices in the same room. Supplying an explicit address helps when multicast is unavailable, but the network must still permit direct UDP traffic.
+
+**Revocation.** The host can revoke a client’s permission for one service. The client can independently forget the saved host key. Both operations affect future connections. Applications must close active sessions separately. If a private key is compromised, peers that trusted it must remove the corresponding authorization or saved key.
+
+**Interrupted sessions.** A new session does not replay previous messages. If a connection fails after a command arrives but before the acknowledgment returns, the sender cannot tell whether the receiver acted on it. For commands that must take effect only once, include a unique request identifier and have the receiver recognize duplicates before applying the command again.
+
+## Reference implementation settings
+
+The [Rust implementation](src/lib.rs) uses [Quinn](https://docs.rs/quinn/latest/quinn/) for QUIC. The following settings describe its behavior. Other implementations can choose different operational limits while preserving the wire format.
+
+| Component | Rust behavior |
+| --- | --- |
+| Discovery | Waits up to five seconds for a matching announcement. Tries up to eight addresses from that answer concurrently and sends the access request over the first authenticated connection. |
+| Interfaces | Listens on all IPv4 interfaces by default. Discovery accepts private and link-local IPv4 addresses. Explicit addresses may also use loopback for local tests. |
+| Connection setup | Allows up to 32 pending connection tasks. The host allows five seconds for the handshake and another five seconds for service authorization. It issues no TLS session resumption tickets. |
+| Data transfer | Gives stream 0 higher scheduling priority than file streams. Allows 16 incoming one-way streams at a time and reserves up to 16 KiB for queued outgoing datagrams. |
+| Connection loss | Requests a ten-second idle timeout and a three-second keepalive interval. When the application polls `follow`, it waits for the current session to close, then discovers the service again. Retry delays double from 100 ms up to three seconds. Access denial or a missing host key stops retries. |
+| Key storage | Stores the private key in PKCS#8 format and peer keys in separate binary files. New Unix directories use mode `0700` and files use `0600`. Existing permissions remain unchanged. The directory must support hard links. |
+
+The protocol has not undergone an independent security audit. The language bindings share the Rust core, so successful communication between them does not establish interoperability with an independently written implementation.
+
+## Evaluation
+
+The [latency benchmark](examples/latency.rs) measures how long a 64-byte message takes to reach the receiver and return to the sender. It verifies each reply, discards 100 warm-up exchanges and measures 1,000 sequential round trips. Pairing is timed separately. Both peers run on one machine using the loopback interface and a single-threaded Tokio runtime.
+
+One optimized build on an Apple M4 Pro running macOS 27.2 and Rust 1.97.1 produced the following results.
+
+| Measurement | Time |
+| --- | ---: |
+| First pairing at a known address | 13.74 ms |
+| Median round trip | 55.9 µs |
+| 95th percentile round trip | 105.5 µs |
+| 99th percentile round trip | 116.2 µs |
+
+These results measure local processing and loopback transport. They exclude discovery and the time packets spend on a physical network. Latency between a phone and a laptop over Wi-Fi remains unmeasured.
+
+In a separate test on the same Mac, two processes discovered each other using mDNS, paired and reconnected. The receiver verified a 3 MiB stream and eight 640-byte datagrams against the original bytes. Delivery of all eight datagrams in this test does not imply a delivery guarantee.
+
+To run the automated tests, the multicast discovery test and the benchmark, use the following commands from the repository root. The second command requires an active interface that permits multicast.
 
 ```sh
 cargo test
 cargo test --test peers discover_and_reconnect_by_name -- --ignored
 cargo run --release --example latency
 ```
-
-The first suite uses real QUIC sockets on loopback. The second requires multicast and a usable LAN interface. The benchmark times first pairing separately, warms the session with 100 exchanges, then reports p50, p95 and p99 for 1,000 sequential 64-byte request/echo pairs on one machine. Each reply is checked. The round trips exclude discovery, microphone buffering, transcription and display time.
-
-**One release run on an Apple M4 Pro** with macOS 27.2 and Rust 1.97.1 measured 55.9 µs median, 105.5 µs p95 and 116.2 µs p99. First pairing by explicit loopback address took 13.74 ms. Both peers shared a single-threaded Tokio runtime. In a separate two-process check on the same Mac, the terminal adapter paired over mDNS, reconnected, transferred a 3 MiB stream and delivered eight paced 640-byte updates. The received bytes matched the input.
-
-These measurements characterize the implementation on a single machine. They do not estimate latency between physical devices. A network evaluation should measure discovery time, session establishment, steady-state round-trip latency and recovery after interruption separately, both at idle and during a concurrent bulk transfer.
