@@ -1,0 +1,33 @@
+[package]
+name = "openprox"
+version = "0.1.0"
+edition = "2024"
+description = "Open Proximity Communication Protocol — direct, paired sessions on a local network"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+subtle = "2"
+zeroize = "1"
+mdns-sd = "0.23"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+aws-lc-rs = "1"
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+anyhow = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-std"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[workspace]
+members = ["bindings/bridge", "bindings/native", "bindings/node"]
+resolver = "3"

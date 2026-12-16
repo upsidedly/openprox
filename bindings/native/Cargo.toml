@@ -1,0 +1,13 @@
+[package]
+name = "openprox-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openprox-bridge = { path = "../bridge" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

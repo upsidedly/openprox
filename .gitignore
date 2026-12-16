@@ -1,0 +1,11 @@
+/target/
+.openprox/
+/openprox-*.zip
+node_modules/
+dist/
+__pycache__/
+*.node
+*.pyc
+*.egg-info/
+*.pk8
+.DS_Store

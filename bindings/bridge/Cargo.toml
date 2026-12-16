@@ -1,0 +1,14 @@
+[package]
+name = "openprox-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+openprox = { path = "../.." }
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+quinn = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["sync", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
